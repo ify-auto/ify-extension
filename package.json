@@ -1,0 +1,10 @@
+{
+  "name": "ify-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "CDP-powered autonomous browser runtime: observes pages, matches the payload manifest, injects scripts and exposes the IFY runtime.",
+  "scripts": {
+    "test": "node test/run-all.js"
+  }
+}

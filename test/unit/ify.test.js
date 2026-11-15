@@ -1,0 +1,294 @@
+/**
+ * Unit test: IFY — the abstract runtime the payload is written against.
+ *
+ * It pins what a payload author can rely on: the request context carries the LOCAL SERVER's run id, a
+ * refusal keeps the server's own code, CDP is gated by the manifest declaration, subscriptions belong to
+ * one execution, and two concurrent runtimes never receive each other's answers.
+ *
+ * Run with: node test/unit/ify.test.js
+ */
+
+let pass = 0;
+let fail = 0;
+const check = (condition, label, detail = '') => {
+  if (condition) {
+    pass += 1;
+    console.log(`  PASS  ${label}`);
+  } else {
+    fail += 1;
+    console.log(`  FAIL  ${label}${detail ? ` — ${detail}` : ''}`);
+  }
+};
+const section = (n, title) => console.log(`\n[${n}] ${title}`);
+
+const { IFY } = await import('../../runtime/IFY.js');
+const { Execution } = await import('../../runtime/Execution.js');
+const { Session } = await import('../../core/Session.js');
+const { Manifest } = await import('../../payload/Manifest.js');
+
+const manifest = new Manifest({
+  id: 'blsify',
+  version: '1.5.1',
+  engine: '1.0.0',
+  schema: {
+    variables: { account: { email: { type: 'string', required: true } } },
+    events: [{ type: 'health' }, { type: 'booking', name: 'EVNT(-[0-9A-Z]{4}){2}' }],
+    capabilities: ['cdp']
+  },
+  pages: [{ id: 'BLS-MAR', match: ['blsinternal'], script: ['diagnose'] }]
+});
+
+const plainManifest = new Manifest({
+  id: 'blsify',
+  version: '1.5.1',
+  engine: '1.0.0',
+  schema: { variables: {}, events: [{ type: 'health' }] },
+  pages: [{ id: 'BLS-MAR', match: ['blsinternal'], script: ['diagnose'] }]
+});
+
+function fakeDispatcher(answers = {}) {
+  return {
+    calls: [],
+    rejected: [],
+    async request(use, input, context, options) {
+      this.calls.push({ use, input, context, options });
+      const answer = answers[use];
+      return typeof answer === 'function' ? answer(input, context) : answer ?? { ok: true };
+    },
+    reject(executionId, reason) {
+      this.rejected.push({ executionId, reason });
+      return 1;
+    }
+  };
+}
+
+function fakeEngine() {
+  return {
+    listened: [],
+    unlistened: [],
+    sent: [],
+    listen({ method, owner, handler, sessionId }) {
+      this.listened.push({ method, owner, sessionId });
+      this.handler = handler;
+      return { ok: true };
+    },
+    unlisten({ method, owner }) {
+      this.unlistened.push({ method, owner });
+      return { ok: true, removed: 1 };
+    },
+    releaseOwner(owner) {
+      this.releasedOwner = owner;
+      return { ok: true, removed: 0 };
+    },
+    async send(tabId, method, params) {
+      this.sent.push({ tabId, method, params });
+      return {};
+    }
+  };
+}
+
+function fakeDomains() {
+  return {
+    acquired: [],
+    released: [],
+    active: () => true,
+    async acquire(owner, tabId, domain) {
+      this.acquired.push({ owner, tabId, domain });
+      return { ok: true, enabled: true };
+    },
+    async release(owner, tabId, domain) {
+      this.released.push({ owner, tabId, domain });
+      return { ok: true, disabled: true };
+    },
+    async releaseOwner(owner) {
+      this.releasedOwner = owner;
+      return { ok: true, released: [{ domain: 'Network' }] };
+    }
+  };
+}
+
+const page = {
+  query: async () => [],
+  text: async () => 'text',
+  click: async () => ({ ok: true }),
+  fill: async () => ({ ok: true }),
+  wait: async () => ({ ok: true })
+};
+
+function build({ usePlain = false, answers = { 'variables.get': { ok: true, value: 'user@example.com' } } } = {}) {
+  const session = new Session({
+    sessionId: 'SESSION-1',
+    executionId: 'EXEC-AAAA-BBBB-CCCC',
+    agreement: ['health', 'booking']
+  });
+  const execution = new Execution({
+    id: 'RUN-INTERNAL-1',
+    runId: 'EXEC-AAAA-BBBB-CCCC',
+    sessionId: 'SESSION-1',
+    payloadId: 'blsify',
+    payloadVersion: '1.5.1',
+    pageId: 'BLS-MAR',
+    script: 'diagnose',
+    tabId: 7,
+    frameId: '0',
+    documentId: 'LOADER-1',
+    url: 'https://morris.blsinternational.com/'
+  }).bind(11);
+  const dispatcher = fakeDispatcher(answers);
+  const engine = fakeEngine();
+  const domains = fakeDomains();
+  const runtime = new IFY({
+    execution,
+    session,
+    manifest: usePlain ? plainManifest : manifest,
+    dispatcher,
+    engine,
+    domains,
+    page,
+    tabs: { open: async () => ({ ok: true, tabId: 8 }) },
+    proxy: { apply: async () => ({ ok: true }), clear: async () => ({ ok: true }) },
+    targets: { session: () => null },
+    deliver: () => {},
+    log: () => {}
+  });
+  return { runtime, execution, session, dispatcher, engine, domains };
+}
+
+section(1, 'the context carries the local server run id, never the internal one');
+const built = build();
+check(built.runtime.context().executionId === 'EXEC-AAAA-BBBB-CCCC', 'the run id is the server id');
+check(built.runtime.context().executionId !== built.execution.id, 'and not the internal execution key');
+check(built.runtime.context().sessionId === 'SESSION-1' && built.runtime.context().pageId === 'BLS-MAR', 'session and page travel with it');
+check(built.runtime.context().documentId === 'LOADER-1', 'and the document id');
+check(Object.isFrozen(built.runtime.context()) === true, 'the context is frozen');
+
+section(2, 'variables are a correlated EVENT request, resolved by the server');
+built.dispatcher.calls.length = 0;
+const email = await built.runtime.variables.get('schema.variables.account.email');
+check(email === 'user@example.com', 'the value itself is returned');
+const call = built.dispatcher.calls[0];
+check(call.use === 'variables.get', 'the use is variables.get');
+check(call.input.path === 'schema.variables.account.email', 'the declared path is sent');
+check(call.context.executionId === 'EXEC-AAAA-BBBB-CCCC', 'the run id is sent');
+check(call.options.execution === built.execution, 'the execution is named for cleanup');
+
+section(3, 'a server refusal keeps the server code');
+const refused = build({ answers: { 'variables.get': { ok: false, error: 'data_missing', message: 'not initialized' } } });
+let failure = null;
+try {
+  await refused.runtime.variables.get('schema.variables.account.email');
+} catch (error) {
+  failure = error;
+}
+check(failure?.code === 'data_missing', 'the code is data_missing');
+check(failure?.name === 'IFYError', 'and it is a structured IFY error');
+
+section(4, 'the mailbox maps a folder to a Gmail scope');
+const mailbox = build({ answers: { 'mailbox.get': { ok: true, emails: [{ id: 'm1' }] } } });
+const messages = await mailbox.runtime.mailbox.get({ folder: 'inbox' });
+check(Array.isArray(messages) && messages.length === 1, 'the messages are returned');
+check(mailbox.dispatcher.calls[0].input.filter === 'in:inbox', 'the folder became in:inbox');
+
+section(5, 'events need the session agreement AND a declaration');
+let undeclared = null;
+try {
+  built.runtime.name('not-declared');
+} catch (error) {
+  undeclared = error;
+}
+check(undeclared?.code === 'undeclared_event_type', 'an undeclared type is refused');
+const generated = built.runtime.name('booking');
+check(/^EVNT(-[0-9A-Z]{4}){2}$/.test(generated), 'a generated name satisfies the declaration pattern');
+
+const health = build({ answers: { 'event.send': { ok: true, event: { name: 'EVNT-AAAA-BBBB' } } } });
+await health.runtime.event.send('health', { ok: true });
+check(health.dispatcher.calls[0].use === 'event.send', 'the event travels as a correlated request');
+check(health.dispatcher.calls[0].input.type === 'health', 'with its type');
+check(/^EVNT-/.test(health.dispatcher.calls[0].input.name), 'and a name that satisfies the declaration');
+
+const notAgreed = build();
+let agreement = null;
+try {
+  await notAgreed.runtime.event.send('not-declared', {});
+} catch (error) {
+  agreement = error;
+}
+check(agreement !== null, 'a type the runtime cannot name is refused');
+
+
+
+section(6, 'CDP is gated by the manifest declaration');
+const gated = build({ usePlain: true });
+let capability = null;
+try {
+  await gated.runtime.cdp.command('Network.getAllCookies', {});
+} catch (error) {
+  capability = error;
+}
+check(capability?.code === 'unsupported_capability', 'a payload that declares nothing cannot use CDP');
+check(gated.dispatcher.calls.length === 0, 'and no request left the runtime');
+
+section(7, 'a declared payload may command and subscribe, and cleanup is its own');
+const capable = build();
+let unsupported = null;
+try {
+  await capable.runtime.cdp.command('Runtime.compileScript', {});
+} catch (error) {
+  unsupported = error;
+}
+check(unsupported?.code === 'unsupported_command', 'a method outside the allowlist is refused');
+
+await capable.runtime.cdp.command('Network.getAllCookies', {});
+check(capable.domains.acquired[0].domain === 'Network', 'the domain is acquired on first use');
+check(capable.engine.sent[0].method === 'Network.getAllCookies', 'and the command is sent');
+
+const subscription = await capable.runtime.cdp.subscribe('Network.requestWillBeSent', 'SUB-1');
+check(subscription.ok === true && subscription.id === 'SUB-1', 'a subscription is created');
+check(capable.engine.listened[0].owner === capable.execution.id, 'owned by this execution');
+capable.engine.handler({ params: { requestId: 'r1' } });
+check(capable.runtime.subscriptions.get('SUB-1').method === 'Network.requestWillBeSent', 'the subscription is recorded');
+
+const removed = await capable.runtime.cdp.unsubscribe('SUB-1');
+check(removed.removed === true, 'it can be removed');
+check(
+  capable.engine.unlistened.some(
+    (entry) => entry.method === 'Network.requestWillBeSent' && entry.owner === capable.execution.id
+  ),
+  'which removes this execution’s listener'
+);
+check(capable.domains.released.length === 1, 'and releases the domain it acquired');
+
+section(8, 'ending an execution releases exactly its own ownership');
+const disposed = build();
+await disposed.runtime.cdp.subscribe('Log.entryAdded', 'SUB-2');
+await disposed.runtime.dispose('script_complete');
+check(disposed.engine.releasedOwner === disposed.execution.id, 'the engine releases this owner');
+check(disposed.domains.releasedOwner === disposed.execution.id, 'the domains release this owner');
+check(disposed.dispatcher.rejected[0]?.executionId === disposed.execution.id, 'pending requests are rejected for it');
+let stale = null;
+try {
+  await disposed.runtime.variables.get('schema.variables.account.email');
+} catch (error) {
+  stale = error;
+}
+check(stale?.code === 'execution_stale', 'and a late call from the page is refused as stale');
+
+section(9, 'two runtimes never share an answer');
+const left = build();
+const right = build();
+right.execution.runId = 'EXEC-DDDD-EEEE-FFFF';
+const leftAnswer = left.runtime.request('variables.get', { path: 'a' });
+const rightAnswer = right.runtime.request('variables.get', { path: 'b' });
+check(left.dispatcher.calls.length === 1 && right.dispatcher.calls.length === 1, 'each runtime made its own request');
+check(left.dispatcher.calls[0].context.executionId === 'EXEC-AAAA-BBBB-CCCC', 'the left request carries its run');
+check(right.dispatcher.calls[0].context.executionId === 'EXEC-DDDD-EEEE-FFFF', 'the right request carries its own');
+await Promise.all([leftAnswer, rightAnswer]);
+check(
+  left.dispatcher.rejected.length === 0 && right.dispatcher.rejected.length === 0,
+  'and neither was cancelled by the other'
+);
+
+console.log(`\n${pass}/${pass + fail} checks passed`);
+process.exitCode = fail === 0 ? 0 : 1;
+
+

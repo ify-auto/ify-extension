@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "IFY Extension Runtime",
+  "version": "1.0.0",
+  "description": "CDP-powered autonomous browser runtime: observes pages, matches the delivered payload manifest, injects payload scripts and exposes the IFY runtime.",
+  "minimum_chrome_version": "116",
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "IFY Extension Runtime",
+    "default_icon": {
+      "16": "assets/icons/icon16.png",
+      "32": "assets/icons/icon32.png",
+      "48": "assets/icons/icon48.png"
+    }
+  },
+  "permissions": [
+    "storage",
+    "debugger",
+    "tabs",
+    "webNavigation",
+    "scripting",
+    "proxy",
+    "webRequest",
+    "webRequestAuthProvider",
+    "alarms"
+  ],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "*://*/*"],
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  }
+}
