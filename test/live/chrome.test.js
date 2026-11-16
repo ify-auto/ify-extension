@@ -119,6 +119,47 @@ async function summaryOn(port, includes) {
 }
 
 /**
+ * THE EXTENSION'S OWN STATUS SNAPSHOT, read through the options page's channel.
+ *
+ * It is the instance's account of itself: the attached targets, the page bridges, the executions and the
+ * CDP consumers. The live assertions about the debugger lifecycle read THIS, not a guess about Chrome.
+ *
+ * The projection happens IN the options page, so the message channel carries three numbers and a short
+ * array instead of the whole snapshot, and a worker that was suspended is given the same "click again"
+ * chance an operator would give it.
+ */
+async function extensionStatus({ tries = 6 } = {}) {
+  if (!configuredA?.options?.cdp) return null;
+  const expression =
+    `chrome.runtime.sendMessage({ __ify: true, use: 'status' }).then((r) => JSON.stringify({` +
+    `  ok: r?.ok === true,` +
+    `  error: r?.error ?? null,` +
+    `  message: r?.message ?? null,` +
+    `  state: r?.status?.state ?? null,` +
+    `  attached: Array.isArray(r?.status?.debugger?.attached) ? r.status.debugger.attached : null,` +
+    `  bridges: Array.isArray(r?.status?.bridge?.sessions) ? r.status.bridge.sessions : null,` +
+    `  executions: Array.isArray(r?.status?.registry?.executions) ? r.status.registry.executions.length : null,` +
+    `  consumers: Array.isArray(r?.status?.debugger?.attached) ? r.status.debugger.attached.map((entry) => entry.consumers) : null` +
+    `}), (error) => JSON.stringify({ ok: false, message: String((error && error.message) || error) }))`;
+  let last = null;
+  for (let attempt = 0; attempt < tries; attempt += 1) {
+    const read = await configuredA.options.cdp.evaluate(expression).catch((error) => ({ ok: false, error: String(error?.message ?? error) }));
+    last = read;
+    if (read?.ok === true && typeof read.value === 'string' && read.value !== 'null') {
+      try {
+        const parsed = JSON.parse(read.value);
+        if (parsed?.ok === true) return parsed;
+      } catch {
+        // A value that is not JSON is reported below, not hidden.
+      }
+    }
+    await sleep(500);
+  }
+  trace('status.unavailable', JSON.stringify(last).slice(0, 400));
+  return { ok: false, unavailable: true, raw: last };
+}
+
+/**
  * Navigates one page through the DevTools protocol (the harness's own client, not the extension's).
  *
  * It then WAITS before connecting again: a tab supports one debugger client, and the harness must not hold
@@ -454,6 +495,27 @@ try {
     check(false, 'the mailbox step was recorded', 'no mailbox or mailbox.error step');
   }
 
+  // ------------------------------------------- [7b] the debugger is DETACHED
+  section('7b', 'the payload ran, and the debugger was never attached for it');
+  const runningStatus = await extensionStatus();
+  const attachedNow = runningStatus?.attached ?? null;
+  check(Array.isArray(attachedNow), 'the instance reports its attached targets', JSON.stringify(runningStatus).slice(0, 300));
+  check(
+    (attachedNow ?? []).length === 0,
+    'NO target is attached, after a payload used context, DOM, variables, mailbox and events',
+    JSON.stringify(attachedNow)
+  );
+  check(
+    (runningStatus?.bridges ?? []).length > 0,
+    'while the page bridge is the channel the payload actually used',
+    JSON.stringify(runningStatus?.bridges?.[0] ?? null).slice(0, 200)
+  );
+  check(
+    (runningStatus?.executions ?? 0) > 0,
+    'and its executions are alive (a document keeps its runs)',
+    String(runningStatus?.executions)
+  );
+
   // -------------------------------------------------------- [8] CDP command set
   section(8, 'the real CDP command set executes and returns real results');
   const toolsOpened = await local.call('POST', '/api/extension/control', {
@@ -721,8 +783,143 @@ try {
     JSON.stringify(failedStatus?.details ?? null).slice(0, 240)
   );
 
-  // ------------------------------- [12] a payload update without the capability
-  section(12, 'a payload UPDATE is verified and replaces the stored package');
+  // -------------------------------- [12] debugger contention, and the CDP boundary
+  section(12, 'another debugger on the tab cannot stop the payload — only IFY.cdp needs the debugger');
+  const plainOpened = await local.call('POST', '/api/extension/control', {
+    extensionId: extensionA,
+    action: 'open',
+    data: { sessionId: sessionA, url: site('/site/plain') }
+  });
+  check(plainOpened.body?.ok === true, 'the plain page was opened', JSON.stringify(plainOpened.body).slice(0, 200));
+  const plainFirst = await until(
+    async () => {
+      const value = await withPage(chromeAPort, '/site/plain', (cdp) =>
+        cdp.evaluate('JSON.stringify({ plain: window.__plain ?? null, ify: typeof window.IFY })')
+      );
+      if (!value?.ok) return null;
+      const parsed = JSON.parse(value.value);
+      return parsed?.plain?.at ? parsed : null;
+    },
+    { timeoutMs: 30000, stepMs: 300, label: 'the plain page injection' }
+  ).catch(() => null);
+  check(plainFirst?.ify === 'object', 'the payload runs with its IFY runtime', String(plainFirst?.ify));
+
+  /**
+   * HOLD a real DevTools session on the tab: this is exactly the state in which `chrome.debugger.attach`
+   * is refused. The payload must not care — its document, its DOM and its IFY runtime do not need the
+   * debugger — and the navigation below is driven through the HELD session, so the extension really sees a
+   * commit while another debugger owns the target.
+   */
+  const plainTarget = await findPage(chromeAPort, '/site/plain');
+  const held = await attachPage(plainTarget);
+  const heldInfo = await held.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
+  check(String(heldInfo?.result?.value).includes('/site/plain'), 'the harness holds a real DevTools session on the tab');
+  await held.send('Page.navigate', { url: site('/site/plain?contended=1') }).catch(() => {});
+  const contended = await until(
+    async () => {
+      const answer = await held
+        .evaluate('JSON.stringify({ plain: window.__plain ?? null, ify: typeof window.IFY, url: location.href })')
+        .catch(() => null);
+      if (!answer?.ok) return null;
+      const parsed = JSON.parse(answer.value);
+      return parsed?.plain?.at && String(parsed.url).includes('contended=1') ? parsed : null;
+    },
+    { timeoutMs: 30000, stepMs: 500, label: 'the contended document' }
+  ).catch(() => null);
+  check(
+    contended?.ify === 'object',
+    'the payload still gets its IFY runtime while another debugger holds the tab',
+    String(contended?.ify)
+  );
+  const bridgeStatus =
+    [...history(extensionA)]
+      .reverse()
+      .find(
+        (entry) => entry.state === 'injection.completed' && String(entry.details?.url ?? '').includes('contended=1')
+      ) ?? null;
+  check(bridgeStatus?.details?.mode === 'bridge', 'the injection reports mode=bridge', String(bridgeStatus?.details?.mode));
+  check(bridgeStatus?.details?.ify === true, 'and ify:true — a full IFY payload, not a fallback');
+  held.close();
+
+  /**
+   * THE OTHER HALF OF THE BOUNDARY: the same contention, but for `IFY.cdp`. The tools payload commands CDP,
+   * so while another debugger owns its tab each command must fail with a STRUCTURED code — while the payload
+   * itself runs normally.
+   */
+  const contendedToolsOpened = await local.call('POST', '/api/extension/control', {
+    extensionId: extensionA,
+    action: 'open',
+    data: { sessionId: sessionA, url: site('/site/tools') }
+  });
+  check(
+    contendedToolsOpened.body?.ok === true,
+    'the tools page was opened',
+    JSON.stringify(contendedToolsOpened.body).slice(0, 200)
+  );
+  await sleep(1500);
+  const toolsTarget = await findPage(chromeAPort, '/site/tools');
+  const toolsHeld = await attachPage(toolsTarget);
+  await toolsHeld.send('Page.navigate', { url: site('/site/tools?contended=1') }).catch(() => {});
+  const toolsContended = await until(
+    async () => {
+      const answer = await toolsHeld
+        .evaluate('JSON.stringify({ tools: window.__tools ?? null, ify: typeof window.IFY })')
+        .catch(() => null);
+      if (!answer?.ok) return null;
+      const parsed = JSON.parse(answer.value);
+      return parsed?.tools?.results?.done === true ? parsed : null;
+    },
+    { timeoutMs: 40000, stepMs: 500, label: 'the contended tools payload' }
+  ).catch(() => null);
+  check(toolsContended?.ify === 'object', 'the CDP payload still runs (it is a payload first)', String(toolsContended?.ify));
+  const contendedResults = toolsContended?.tools?.results ?? {};
+  const contendedRefusal = contendedResults['Page.enable']?.error ?? null;
+  if (contendedRefusal !== null) {
+    check(
+      contendedRefusal === 'cdp_attach_failed',
+      'IFY.cdp reports cdp_attach_failed while another debugger owns the tab',
+      JSON.stringify(contendedResults['Page.enable'] ?? null).slice(0, 200)
+    );
+  } else {
+    blocked(
+      'CDP contention',
+      'Chrome allowed a second debugger client on this build, so no attach failure could be produced; the payload still ran and its later CDP calls were served'
+    );
+  }
+  check(
+    String(contendedResults['Input.dispatchMouseEvent'] ?? '').length > 0,
+    'and the payload kept going after the refused command',
+    JSON.stringify(contendedResults['Input.dispatchMouseEvent'] ?? null).slice(0, 120)
+  );
+  toolsHeld.close();
+
+  // ...and once the other debugger is gone, IFY.cdp attaches again on demand.
+  await sleep(600);
+  await navigate(chromeAPort, '/site/tools', site('/site/tools'));
+  const recovered = await until(
+    async () => {
+      const value = await withPage(chromeAPort, '/site/tools', (cdp) =>
+        cdp.evaluate('JSON.stringify({ tools: window.__tools ?? null, ify: typeof window.IFY })')
+      );
+      if (!value?.ok) return null;
+      const parsed = JSON.parse(value.value);
+      return parsed?.tools?.results?.done === true ? parsed : null;
+    },
+    { timeoutMs: 40000, stepMs: 500, label: 'the recovered CDP payload' }
+  ).catch(() => null);
+  check(
+    recovered?.tools?.results?.['DOM.getDocument']?.nodeId === 1,
+    'with the debugger free, IFY.cdp attaches again and returns a real result',
+    JSON.stringify(recovered?.tools?.results?.['DOM.getDocument'] ?? null).slice(0, 160)
+  );
+  check(
+    recovered?.tools?.results?.['DOM.querySelector']?.nodeId > 0,
+    'and a second command reuses the SAME session (its node id is valid)',
+    JSON.stringify(recovered?.tools?.results?.['DOM.querySelector'] ?? null).slice(0, 160)
+  );
+
+  // ------------------------------- [13] a payload update without the capability
+  section(13, 'a payload UPDATE is verified and replaces the stored package');
   const manifestV2 = {
     ...manifestV1,
     version: '1.0.1',
@@ -754,13 +951,22 @@ try {
   check(synced.body?.ok === true, 'the extension accepted the PAYLOAD update', JSON.stringify(synced.body).slice(0, 200));
   const socketNow = local.sockets().find((entry) => entry.extensionId === extensionA);
   check(socketNow?.payload?.version === '1.0.1', 'and now holds the newer package', JSON.stringify(socketNow?.payload ?? null));
+  const synchronizedStatus = await until(
+    async () => {
+      const entries = history(extensionA).filter((entry) => entry.state === 'payload.synchronized');
+      const newest = entries[entries.length - 1] ?? null;
+      return newest?.details?.version === '1.0.1' ? newest : null;
+    },
+    { timeoutMs: 20000, stepMs: 300, label: 'the payload.synchronized status for the new version' }
+  ).catch(() => null);
   check(
-    history(extensionA).filter((entry) => entry.state === 'payload.synchronized').length >= 2,
-    'the synchronization is reported per delivery'
+    synchronizedStatus?.details?.version === '1.0.1',
+    'the synchronization is reported per delivery (the newest status names the new version)',
+    JSON.stringify(synchronizedStatus?.details ?? null).slice(0, 200)
   );
 
   // -------------------------------- [13] capability restrictions in the page
-  section(13, 'a payload that declares no capability cannot use CDP');
+  section(14, 'a payload that declares no capability cannot use CDP');
   const deniedOpened = await local.call('POST', '/api/extension/control', {
     extensionId: extensionA,
     action: 'open',
@@ -800,71 +1006,6 @@ try {
   await closePage(chromeAPort, '/site/denied');
 
 
-
-  // -------------------------------- [14] debugger contention and fallback
-  section(14, 'another debugger on the tab is reported, and the scripting fallback is honest');
-  const plainOpened = await local.call('POST', '/api/extension/control', {
-    extensionId: extensionA,
-    action: 'open',
-    data: { sessionId: sessionA, url: site('/site/plain') }
-  });
-  check(plainOpened.body?.ok === true, 'the plain page was opened', JSON.stringify(plainOpened.body).slice(0, 200));
-  await sleep(2000);
-  const plainCdp = await until(
-    async () => {
-      const value = await withPage(chromeAPort, '/site/plain', (cdp) =>
-        cdp.evaluate('JSON.stringify({ plain: window.__plain ?? null, ify: typeof window.IFY })')
-      );
-      if (!value?.ok) return null;
-      const parsed = JSON.parse(value.value);
-      return parsed?.plain?.at ? parsed : null;
-    },
-    { timeoutMs: 30000, stepMs: 300, label: 'the plain page injection' }
-  );
-  check(plainCdp.ify === 'object', 'in CDP mode the page facade exists', String(plainCdp.ify));
-
-  // HOLD a DevTools session on the tab: this is the real contention `chrome.debugger` refuses.
-  const plainTarget = await findPage(chromeAPort, '/site/plain');
-  const held = await attachPage(plainTarget);
-  const heldInfo = await held.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
-  check(String(heldInfo?.result?.value).includes('/site/plain'), 'the harness holds a real DevTools session on the tab');
-  await held.send('Page.navigate', { url: site('/site/plain') }).catch(() => {});
-  await sleep(2500);
-  held.close();
-
-  const contended = await withPage(chromeAPort, '/site/plain', async (cdp) => {
-    const answer = await cdp.evaluate('JSON.stringify({ plain: window.__plain ?? null, ify: typeof window.IFY })');
-    return answer?.ok ? JSON.parse(answer.value) : null;
-  });
-  const scriptingStatus =
-    [...history(extensionA)]
-      .reverse()
-      .find((entry) => entry.state === 'injection.completed' && entry.details?.mode === 'scripting') ?? null;
-  if (contended?.plain?.at) {
-    check(contended.ify === 'undefined', 'the fallback ran the script WITHOUT the IFY bridge', String(contended.ify));
-    check(scriptingStatus !== null, 'and the status reports mode=scripting', JSON.stringify(scriptingStatus?.details ?? null).slice(0, 240));
-    check(scriptingStatus?.details?.ify === false, 'with ify:false, never a claim of CDP or IFY');
-  } else {
-    blocked(
-      'debugger contention fallback',
-      'Chrome did not refuse chrome.debugger.attach while a DevTools session was held, so the fallback path was not reached'
-    );
-  }
-
-  // ...and recovery once the other debugger is gone.
-  await sleep(600);
-  await navigate(chromeAPort, '/site/plain', site('/site/plain'));
-  const recovered = await until(
-    async () => {
-      const value = await withPage(chromeAPort, '/site/plain', async (cdp) => {
-        const answer = await cdp.evaluate('JSON.stringify({ plain: window.__plain ?? null, ify: typeof window.IFY })');
-        return answer?.ok ? JSON.parse(answer.value) : null;
-      });
-      return value?.plain?.at && value.ify === 'object' ? value : null;
-    },
-    { timeoutMs: 30000, stepMs: 400, label: 'the recovered CDP injection' }
-  );
-  check(recovered.ify === 'object', 'once the debugger is free, the extension injects through CDP again', String(recovered.ify));
 
   // ------------------- [15] navigate and reload through IFY (real Page.*)
   section(15, 'IFY.browser.navigate() and IFY.browser.reload() drive real Page.navigate/Page.reload');
@@ -914,6 +1055,23 @@ try {
     local.sockets().some((entry) => entry.extensionId === extensionA),
     'the socket stays connected: a stop ends a session, not the instance'
   );
+
+  /**
+   * THE DEBUGGER IS RELEASED BY THE STOP. Every CDP consumer belonged to an execution of the session that
+   * just ended, so the instance reports no attached target and no consumer left behind.
+   */
+  const stoppedStatus = await extensionStatus();
+  check(
+    (stoppedStatus?.attached ?? []).length === 0,
+    'after the stop, no target is attached',
+    JSON.stringify(stoppedStatus?.attached ?? null)
+  );
+  check(
+    (stoppedStatus?.executions ?? -1) === 0,
+    'and no execution of the session survives',
+    String(stoppedStatus?.executions)
+  );
+  check((stoppedStatus?.bridges ?? []).length === 0, 'with its page bridges closed', String((stoppedStatus?.bridges ?? []).length));
 
   const afterStop = await withPage(chromeAPort, '/site/live?case=redirect', (cdp) =>
     cdp.evaluate(

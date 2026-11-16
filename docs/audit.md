@@ -195,16 +195,79 @@ open defect it found — is in [`live-verification.md`](live-verification.md).
    `gateway.rotateProxy`, which applies a rotation through the existing PROXY command lane. A socket-only
    instance has no such lane, so the call returns the server's own refusal (`extension_offline`) instead of
    pretending. `IFY.proxy.set()` / `clear()` apply a configuration locally under the `proxy` capability.
-3. **A CDP subscription holds the debugger lease.** While a payload is subscribed, the target stays
-   attached; when the last subscription ends, the injector releases the lease and detaches. A payload that
-   calls IFY after its script has returned and after its last subscription ended is refused as
-   `execution_stale` — by design.
-4. **Out-of-process frames.** Injection uses the flattened CDP child session when Chrome exposes one. A
-   cross-origin frame that is not auto-attached is reported (`context_unavailable`), never injected by
-   guesswork.
-5. **The scripting fallback cannot carry IFY.** When another debugger owns the tab, the same scripts run
-   through `chrome.scripting` and the result says `mode: "scripting"`, `ify: false`.
+3. **The CDP session belongs to the execution.** A payload's first `IFY.cdp` operation attaches the debugger
+   and the session is kept while that execution runs (a CDP session is stateful: a `DOM` node id only means
+   something inside it); it is released as soon as the payload's script is done with CDP, or when the
+   execution ends. A payload that never calls `IFY.cdp` never attaches anything — measured: `attached: []`
+   while a payload used context, DOM, variables, mailbox and events.
+4. **Out-of-process frames.** A cross-origin frame that Chrome does not expose to `chrome.scripting` is
+   reported (`frame_unavailable`), never injected by guesswork.
+5. **A page-initiated navigation ends its own execution.** A payload that navigates the document it is
+   running in (or that gets redirected) is a new document: the old execution ends and the new document is
+   injected again. A call that arrives after the document is gone is refused `execution_stale` — and the
+   refusal is delivered over the same page bridge, so the payload sees the code instead of a timeout.
 6. **Authenticity stays the local server's.** The extension verifies every SHA-256 hash; the Ed25519
    delivery signature is verified by the local server before it stores a payload, and the extension never
    holds the private key.
+
+
+## 8. Phase 2 — the runtime/CDP separation
+
+The Phase-1 runtime injected with `chrome.debugger` and carried IFY over `Runtime.addBinding`. That made the
+debugger a **mandatory dependency of payload execution**, and it produced a real defect: a debugger detach
+(the injector's own settle, or DevTools opening) invalidated every execution of the tab, so a payload's
+second `IFY` call in the same script could be refused `execution_stale`.
+
+### Coupling points that were removed
+
+| Coupling | Where it was | What replaced it |
+|---|---|---|
+| Injection needed a debugger lease + `Runtime.evaluate` | `inject/Injector.js` (`lease`, `prepare`, `facade`, `execute`) | `chrome.scripting.executeScript` (relay → facade → script), no debugger |
+| The page → worker channel WAS the CDP binding | `core/Runtime.js` (`Runtime.bindingCalled`), `runtime/Facade.js` | `bridge/Relay.js` (ISOLATED world) + one `chrome.runtime` Port (`bridge/Bridge.js`) |
+| Answering a page request needed `Runtime.evaluate` | `Injector.resolve/deliver/answerPage` | `bridge.send(session, { kind: 'answer' })` |
+| `IFY.dom` and `IFY.browser.url` were CDP evaluations | `browser/Page.js` | native DOM in `runtime/Facade.js`; `bridge/Frame.js` for the worker-side adapter |
+| Execution lifetime was tied to the debugger (dispose on script return, dispose on detach) | `Injector.execute`, `Runtime`'s `onDetach` | an execution belongs to its DOCUMENT; `cdp/Engine.js` owns the debugger only |
+| A subscription/lease kept the target attached for the document | `Injector.settle`, `IFY.cdp` | a CDP consumer per execution, released when the script is done with CDP or the execution ends |
+| The scripting fallback existed because a debugger might be missing | `Injector.fallback` | removed: injection never needs the debugger, so there is nothing to fall back from |
+
+### Before / after — the debugger lifecycle
+
+```
+BEFORE (every matching navigation)
+  observe → lease (chrome.debugger.attach) → Page.getFrameTree → Runtime.enable
+          → Runtime.addBinding → Runtime.evaluate(facade) → Runtime.evaluate(script)
+          → settle (detach, unless a subscription holds it) → onDetach disposes the tab's executions
+
+AFTER (every matching navigation)
+  observe → scripting.executeScript(relay) → Port connects (tab/frame/document from Chrome)
+          → scripting.executeScript(facade, MAIN world) → scripting.executeScript(script, MAIN world)
+          → execution stays alive with its document; NO debugger call anywhere
+
+AFTER (a payload actually asks for CDP)
+  IFY.cdp.* → engine.acquire(tab, { owner: execution }) → attach (once; concurrent callers share it)
+            → command / subscription → cdp.consumer.release → detach when the last consumer is gone
+            → an unexpected detach settles pending commands with cdp_detached and the NEXT call re-attaches
+```
+
+### Before / after — the IFY request
+
+```
+BEFORE  page → Runtime.addBinding → CDP event → bindingCalled(executionContextId)
+             → IFY.js → EVENT request on the socket → answer → Runtime.evaluate(window.__ifyResolve)
+
+AFTER   page → postMessage → relay (ISOLATED) → Port → pageMessage(session)
+             → IFY.js → EVENT request on the socket → answer → Port → relay → postMessage → the promise
+        (the document is `port.sender`'s tab/frame/documentId; the script is identified by its own token)
+```
+
+### Tests that prove it
+
+| Suite | What it pins |
+|---|---|
+| `test/unit/bridge.test.js` | document identity from `port.sender`, reconnect rebinds, a closed document refuses a late reconnect, a new injection re-opens it, no debugger call |
+| `test/unit/injector.test.js` | injection via `chrome.scripting` only — a `chrome.debugger` stub that THROWS on `attach` stays untouched — plus sequential requests, stale documents, document replacement |
+| `test/unit/ify.test.js` | normal IFY calls acquire NO consumer; `IFY.cdp` acquires one per execution, reuses it, releases it when idle, and a detach does not invalidate the execution |
+| `test/unit/engine.test.js` | concurrent acquisitions share one attach, one release does not detach while another consumer holds, an unexpected detach settles the command and allows a re-attach, a closed target is `cdp_target_closed` |
+| `test/unit/facade.test.js` | requests travel over `postMessage`, the answer settles the right promise, DOM and `browser.url` send NOTHING |
+| `test/live/chrome.test.js` | the whole lifecycle in real Chrome, including `attached: []` after a normal payload and `attached` only after `IFY.cdp` |
 

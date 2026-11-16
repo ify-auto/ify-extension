@@ -1,55 +1,72 @@
 /**
  * THE INJECTOR — where the extension decides when and where payload scripts run.
  *
- * THE DECISION BELONGS HERE. The local server no longer sends an injection command for a navigation: this
- * class observes a document, matches its url against the delivered manifest, resolves the scripts the
- * manifest assigns, and runs them in order. The local server keeps everything else (variables, mailbox,
- * events, sessions) and never learns a page was injected until the extension reports it.
+ * THE DECISION BELONGS HERE. The local server sends no injection command for a navigation: this class
+ * observes a document, matches its url against the delivered manifest, resolves the scripts the manifest
+ * assigns, and runs them in order. The local server keeps everything else (variables, mailbox, events,
+ * sessions) and never learns a page was injected until the extension reports it.
  *
- * THE LIFECYCLE, ONCE PER DOCUMENT:
+ * THE LIFECYCLE, ONCE PER DOCUMENT — AND WITH NO DEBUGGER ANYWHERE:
  *
- *   1. the tab must be CLAIMED by a started session      (no session's tab, no payload code)
- *   2. the url must match a manifest page                (a non-matching page runs nothing)
- *   3. a debugger lease is taken                         (attach on demand, release when done)
- *   4. the document id (loader id) and its context are resolved
- *   5. ownership claims `tab:frame:loader:url:page`      (one injection per document, never two)
- *   6. the page facade and the CDP binding are installed
- *   7. each script runs in the manifest's order          (the first failure stops the rest)
- *   8. the lease is released unless a CDP subscription keeps the target alive
+ *   1. the tab must be CLAIMED by a started session        (no session's tab, no payload code)
+ *   2. the url must match a manifest page                  (a non-matching page runs nothing)
+ *   3. the RELAY is injected with `chrome.scripting`       (ISOLATED world, one Port per document)
+ *   4. the relay's Port names the document                 (tab, frame and document id come from Chrome)
+ *   5. ownership claims `tab:frame:document:url:page`      (one injection per document, never two)
+ *   6. executions of a document that was replaced end      (a navigation ends ITS document, not the tab)
+ *   7. the FACADE is installed in the page's MAIN world    (`chrome.scripting`, no `Runtime.evaluate`)
+ *   8. each script runs in the manifest's order            (the first failure stops the rest)
  *
- * A SCRIPTING FALLBACK exists for the one case CDP cannot cover — another debugger is already attached to
- * the tab (DevTools). It runs the SAME scripts through `chrome.scripting`, reports `mode: 'scripting'`, and
- * says plainly that the IFY bridge is unavailable in that mode. It is never silent about the difference.
+ * NO DEBUGGER IS ATTACHED, LEASED OR DETACHED BY ANY STEP ABOVE. The only thing that can attach one is
+ * `IFY.cdp` (through `runtime/IFY.js` and `cdp/Engine.js`), one operation at a time.
+ *
+ * THE EXECUTION OUTLIVES ITS SCRIPT. A payload's run stays registered while its DOCUMENT is alive, so a
+ * second request from the same document is not `execution_stale` — that refusal is reserved for a document
+ * that really is gone (a navigation, a closed tab, an ended session).
  */
 
-import { IFYError } from '../core/Errors.js';
-import { ERRORS, BINDING, RESOLVE } from '../core/Protocol.js';
+import { isPlain, isText } from '../core/Errors.js';
+import { ERRORS, KINDS, RESOLVE } from '../core/Protocol.js';
 import { Execution } from '../runtime/Execution.js';
 import { IFY } from '../runtime/IFY.js';
 import * as Facade from '../runtime/Facade.js';
 import { Ownership } from './Ownership.js';
-import { isPlain, isText } from '../core/Errors.js';
 
 const refusal = (error, message, extra = {}) => ({ ok: false, error, message, ...extra });
 
-/** How long a document's execution context may take to appear after `Runtime.enable`. */
-const CONTEXT_TIMEOUT_MS = 2500;
+/** How long one payload script may take before its run is reported as failed. */
+const SCRIPT_TIMEOUT_MS = 120000;
 
 export class Injector {
   /**
    * @param {object} options
    * @param {object} options.sync - the payload Sync
    * @param {object} options.registry - the Registry
-   * @param {object} options.engine - the CDP Engine
+   * @param {object} options.engine - the CDP Engine (navigation consumers only)
    * @param {object} options.targets - the Targets tracker
    * @param {object} options.domains - the Domains registry
    * @param {object} options.tabs - the Tabs helper
-   * @param {object} options.page - the page operations adapter
+   * @param {object} options.page - the CDP navigation adapter (`browser/Page.js`)
+   * @param {object} options.frame - the page adapter (`bridge/Frame.js`)
+   * @param {object} options.bridge - the Bridge registry
    * @param {object} options.proxy - the proxy adapter
    * @param {object} options.dispatcher - the EVENT Dispatcher
    * @param {(step: string, detail?: any) => any} [options.log]
    */
-  constructor({ sync, registry, engine, targets, domains, tabs, page, proxy, dispatcher, log = () => {} }) {
+  constructor({
+    sync,
+    registry,
+    engine,
+    targets,
+    domains,
+    tabs,
+    page,
+    frame = null,
+    bridge = null,
+    proxy,
+    dispatcher,
+    log = () => {}
+  }) {
     this.sync = sync;
     this.registry = registry;
     this.engine = engine;
@@ -57,13 +74,13 @@ export class Injector {
     this.domains = domains;
     this.tabs = tabs;
     this.page = page;
+    this.frame = frame;
+    this.bridge = bridge;
     this.proxy = proxy;
     this.dispatcher = dispatcher;
     this.log = log;
     this.ownership = new Ownership({ log });
-    /** The leases this injector holds, so a tab with live subscriptions stays attached. */
-    this.leases = new Set();
-    /** internal execution id -> { execution, runtime } — the live IFY runtimes. */
+    /** internal execution id -> { execution, runtime } — the live IFY runtimes, one per script per document. */
     this.runtimes = new Map();
     /** tabId -> Promise — one injection at a time per tab. */
     this.queue = new Map();
@@ -83,9 +100,8 @@ export class Injector {
    * The entry point the Observer calls for one reported navigation.
    *
    * ONE INJECTION AT A TIME PER TAB. Two signals for the same document (an `open` and the observer's own
-   * commit, a redirect chain, a replayed event) must not race: the second would take its own debugger lease,
-   * see the document as already claimed, and release a lease the first is still using. They are serialised
-   * here, and the second one then answers `duplicate` against a finished document.
+   * commit, a redirect chain, a replayed event) must not race: the second would find the document already
+   * claimed and could end executions the first is still using. They are serialised here.
    */
   async run(input = {}) {
     const id = Number(input?.tabId);
@@ -127,194 +143,68 @@ export class Injector {
       return matched;
     }
 
-    const prepared = await this.prepare({ tabId: id, frameId, url, session });
-    if (prepared.ok !== true) return prepared;
-
-    return this.execute(prepared);
+    return this.execute({
+      tabId: id,
+      frameId: Number.isInteger(frameId) ? frameId : 0,
+      url,
+      transition,
+      session,
+      matched
+    });
   }
 
-  /** Takes (or reuses) the injector's debugger lease on one tab. */
-  async lease(tabId) {
-    const id = Number(tabId);
-    if (this.leases.has(id)) return { ok: true, reused: true };
-    const leased = await this.engine.lease(id, { reason: 'inject' });
-    if (leased.ok !== true) return refusal(leased.error ?? ERRORS.debugger_unavailable, leased.message ?? null);
-    this.leases.add(id);
-    return { ok: true, reused: leased.reused === true };
-  }
-
-  /** Waits for a document's execution context to be reported by CDP. */
-  async context(tabId, frameId, timeoutMs = CONTEXT_TIMEOUT_MS) {
-    const started = Date.now();
-    for (;;) {
-      const context = this.targets.context(tabId, frameId);
-      if (context) return context;
-      if (Date.now() - started > timeoutMs) return null;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  }
-
-  /**
-   * WAITS FOR THE DOCUMENT TO BE READY BEFORE ANY SCRIPT RUNS.
-   *
-   * `webNavigation.onCommitted` fires while the document is still being parsed, and evaluating a script into a
-   * document that is still settling was measured HANGING `Runtime.evaluate` until the injector's own timeout
-   * (a redirect landing page did exactly that, twice, in this suite). The document is polled through CDP until
-   * it reports `interactive` or `complete`, which is when a payload can actually see its DOM.
-   */
-  async ready(tabId, contextId, cdpSession, timeoutMs = 8000) {
-    const started = Date.now();
-    for (;;) {
-      let state = null;
-      try {
-        const answer = await this.engine.send(
-          tabId,
-          'Runtime.evaluate',
-          { expression: 'document.readyState', contextId, returnByValue: true },
-          cdpSession
-        );
-        state = answer?.result?.value ?? null;
-      } catch (error) {
-        // A context that vanished is the caller's answer; anything else is retried until the deadline.
-        if (String(error?.code ?? '') === 'target_gone') return { ok: false, state: 'gone', message: error.message };
-      }
-      if (state === 'interactive' || state === 'complete') return { ok: true, state };
-      if (Date.now() - started > timeoutMs) return { ok: false, state, message: `the document stayed "${state}"` };
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  }
-
-  /**
-   * Attaches, resolves the document, and validates that the document's OWN url still matches the manifest.
-   *
-   * The re-match matters for redirects: the reported url may be replaced by the committed one, and routing
-   * must follow the document that actually exists.
-   */
-  async prepare({ tabId, frameId, url, session }) {
-    const leased = await this.lease(tabId);
-    if (leased.ok !== true) {
-      // Another debugger owns this tab. The scripting fallback still runs page-only payload scripts.
-      return this.fallback({ tabId, frameId, url, session, reason: leased.error });
+  /** Injects the relay, waits for its Port, claims the document, installs the facade and runs the scripts. */
+  async execute({ tabId, frameId, url, transition, session, matched }) {
+    if (!this.bridge || !this.frame) {
+      return refusal(ERRORS.bridge_unavailable, 'this runtime has no page bridge');
     }
 
-    let tree = null;
-    try {
-      tree = await this.engine.send(tabId, 'Page.getFrameTree', {}, this.targets.session(tabId, frameId)?.sessionId ?? null);
-      this.targets.note(tabId, tree?.frameTree);
-    } catch (error) {
-      this.log('frame-tree-failed', error?.message ?? String(error));
+    // THE RELAY. No debugger, no binding: an ISOLATED content script with a Port to this worker.
+    const installed = await this.bridge.install({ tabId, frameId });
+    if (installed.ok !== true) {
+      this.note('injection.failed', { tabId, url, error: installed.error, message: installed.message });
+      return refusal(installed.error, installed.message);
     }
 
-    // THE FRAME MARKER THE RUNTIME USES IS NOT A CDP FRAME ID. `webNavigation` says `0` for the main frame;
-    // CDP names frames with protocol ids. The frame is resolved here, and an unknown subframe is REFUSED
-    // rather than injected by guessing.
-    const root = tree?.frameTree?.frame ?? null;
-    const marker = frameId === null || frameId === undefined ? 0 : frameId;
-    const isMain = String(marker) === '0';
-    const cdpFrame = isMain ? root : this.findFrame(tree?.frameTree ?? null, url);
-    if (!isMain && !cdpFrame) {
-      await this.settle(tabId);
-      this.note('injection.failed', { tabId, url, error: ERRORS.frame_unavailable, frameId: marker });
-      return refusal(ERRORS.frame_unavailable, 'this frame is not part of the tab frame tree');
+    const live = await this.bridge.wait({ tabId, frameId, url });
+    if (live.ok !== true) {
+      this.note('injection.failed', { tabId, url, error: live.error, message: live.message });
+      return refusal(live.error, live.message);
     }
+    const target = live.session;
+    const documentId = isText(target.documentId) ? target.documentId : null;
+    /**
+     * THE DOCUMENT URL IS THE ONE THE NAVIGATION REPORTED, not the one the relay was created in: a page that
+     * changes its own url with `pushState` keeps its Port (and its sender url) while its DOCUMENT URL moves,
+     * and routing must follow the url the page is on now.
+     */
+    const documentUrl = isText(url) ? url : isText(target.url) ? target.url : url;
+    const pageId = matched.pageId;
 
-    const documentUrl = isText(cdpFrame?.url) ? cdpFrame.url : url;
-    const documentId = isText(cdpFrame?.loaderId) ? cdpFrame.loaderId : null;
-    const documentFrameId = isText(cdpFrame?.id) ? cdpFrame.id : String(marker);
-
-    const matched = await this.sync.match(documentUrl);
-    if (matched.ok !== true) {
-      await this.settle(tabId);
-      return { ...matched, ignored: matched.error === 'page_not_found' };
-    }
-
-    // `Runtime` is enabled ONLY for this lease: it is what reports the execution contexts, and it is
-    // released as soon as the lease is settled. No unconditional CDP monitoring.
-    const runtimeReady = await this.domains.acquire(`inject:${Number(tabId)}`, tabId, 'Runtime');
-    if (runtimeReady.ok !== true) {
-      await this.settle(tabId);
-      return refusal(runtimeReady.error, runtimeReady.message);
-    }
-
-    const context = await this.context(tabId, documentFrameId);
-    if (!context) {
-      await this.settle(tabId);
-      this.note('injection.failed', { tabId, url: documentUrl, error: ERRORS.context_unavailable });
-      return refusal(ERRORS.context_unavailable, 'the document reported no execution context');
-    }
-
-    // THE DOCUMENT MUST BE READY. A commit is not a document: polling until `interactive`/`complete` is what
-    // keeps an evaluate out of a still-settling page (and a later `complete` signal is free to retry, because
-    // nothing has been claimed yet).
-    const cdpSession = this.targets.session(tabId, documentFrameId)?.sessionId ?? null;
-    const readiness = await this.ready(tabId, context.id, cdpSession);
-    if (readiness.ok !== true) {
-      await this.settle(tabId);
+    // ONE INJECTION PER DOCUMENT. The key carries Chrome's document id, so a reload or a redirect is a NEW
+    // document and runs again, while a second signal for the same one does not.
+    const key = Ownership.key({ tabId, frameId, documentId, url: documentUrl, pageId });
+    const claim = this.ownership.begin(key);
+    if (claim.ok !== true) {
       this.note('injection.skipped', {
         tabId,
         url: documentUrl,
-        pageId: matched.pageId,
-        error: ERRORS.context_unavailable,
-        state: readiness.state
+        pageId,
+        error: claim.error ?? ERRORS.duplicate_ignored
       });
-      return refusal(ERRORS.context_unavailable, readiness.message ?? 'the document was not ready');
+      return { ok: true, duplicate: true, pageId, url: documentUrl, documentId };
     }
 
-    return {
-      ok: true,
-      tabId: Number(tabId),
-      frameId: documentFrameId,
-      marker,
-      session,
-      matched,
-      url: documentUrl,
-      documentId,
-      contextId: context.id,
-      cdpSession,
-      mode: 'cdp'
-    };
-  }
-
-  /** The CDP frame in a frame tree whose url is this one (a subframe the runtime reported). */
-  findFrame(tree, url) {
-    if (!tree || !isText(url)) return null;
-    let found = null;
-    const walk = (node) => {
-      if (found) return;
-      const frame = node?.frame;
-      if (frame && typeof frame.url === 'string' && frame.url === url && frame.parentId !== undefined) found = frame;
-      for (const child of Array.isArray(node?.childFrames) ? node.childFrames : []) walk(child);
-    };
-    // The ROOT is the main frame; a subframe is anything below it.
-    for (const child of Array.isArray(tree.childFrames) ? tree.childFrames : []) walk(child);
-    return found;
-  }
-
-  /**
-   * Runs the manifest's scripts for one matched document, exactly once.
-   *
-   * @param {object} prepared - the result of `prepare()`
-   */
-  async execute(prepared) {
-    const { tabId, frameId, session, matched, url, documentId, contextId, cdpSession } = prepared;
-    const pageId = matched.pageId;
-    const key = Ownership.key({ tabId, frameId, documentId, url, pageId });
-
-    const claim = this.ownership.begin(key);
-    if (claim.ok !== true) {
-      this.note('injection.skipped', { tabId, url, pageId, error: claim.error ?? ERRORS.duplicate_ignored });
-      // This call took its own lease in `prepare`; it gives it back now, unless a run is genuinely in
-      // flight on the same tab (then that run's own settle releases it).
-      await this.settle(tabId);
-      return { ok: true, duplicate: true, pageId, url, documentId };
-    }
-
-    const installed = [];
+    const started = [];
     let failure = null;
     let executed = [];
 
     try {
-      const facade = await this.facade({ tabId, frameId, session, matched, url, contextId, cdpSession });
+      // A DOCUMENT THAT REPLACED ANOTHER ENDS THE OTHER. The tab is not involved: only executions of a
+      // DIFFERENT document in this frame are ended, so a live document keeps its own runs.
+      await this.supersede({ tabId, frameId, documentId, url: documentUrl });
+
+      const facade = await this.installFacade({ tabId, frameId, session, matched, documentId, documentUrl });
       if (facade.ok !== true) {
         failure = { error: facade.error ?? ERRORS.bridge_unavailable, message: facade.message ?? null };
       } else {
@@ -328,10 +218,10 @@ export class Injector {
             pageId,
             script: entry.name,
             tabId,
-            frameId,
+            frameId: String(frameId),
             documentId,
-            url
-          }).bind(contextId);
+            url: documentUrl
+          });
 
           const added = this.registry.add(execution);
           if (added.ok !== true) {
@@ -346,7 +236,7 @@ export class Injector {
             dispatcher: this.dispatcher,
             engine: this.engine,
             domains: this.domains,
-            page: this.page,
+            page: this.frame,
             tabs: this.tabs,
             proxy: this.proxy,
             targets: this.targets,
@@ -355,34 +245,7 @@ export class Injector {
           });
           this.runtimes.set(execution.id, { execution, runtime });
 
-          let verdict = null;
-          try {
-            const answer = await this.engine.send(
-              tabId,
-              'Runtime.evaluate',
-              {
-                expression: Facade.wrap(entry.source, { name: entry.name, executionId: session.executionId }),
-                contextId,
-                returnByValue: true,
-                awaitPromise: true,
-                userGesture: true
-              },
-              cdpSession
-            );
-            verdict = answer?.result?.value ?? null;
-            if (answer?.exceptionDetails) {
-              verdict = {
-                ok: false,
-                code: ERRORS.script_failed,
-                message: String(
-                  answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text ?? 'the script failed'
-                ).slice(0, 400)
-              };
-            }
-          } catch (error) {
-            verdict = { ok: false, code: error?.code ?? ERRORS.script_failed, message: error?.message ?? String(error) };
-          }
-
+          const verdict = await this.runScript({ tabId, frameId, session, matched, execution });
           if (!verdict || verdict.ok !== true) {
             failure = {
               error: verdict?.code ?? ERRORS.script_failed,
@@ -390,52 +253,44 @@ export class Injector {
               script: entry.name
             };
             executed = [...executed, { name: entry.name, ok: false, message: failure.message }];
-            await runtime.dispose('script_failed');
-            this.runtimes.delete(execution.id);
-            this.registry.drop(execution.id);
+            await this.end(execution.id, 'script_failed');
             break;
           }
 
           executed = [...executed, { name: entry.name, ok: true, value: verdict.value ?? null }];
-          // A script that asked for nothing lives no longer than its own return. A CDP SUBSCRIPTION is the
-          // only thing that keeps the execution (and the debugger lease) alive after it; a domain acquired by
-          // a one-off command is released here with the execution, so no tab is left attached.
-          if (execution.subscriptions.size === 0) {
-            await runtime.dispose('script_complete');
-            this.runtimes.delete(execution.id);
-            this.registry.drop(execution.id);
-          } else {
-            installed.push(execution.id);
-          }
+          // THE EXECUTION STAYS REGISTERED. Its document is alive, so a request that arrives after the
+          // script returned (a timer, a promise chain, a second call) is served, not refused. It ends when
+          // its DOCUMENT ends — never because a debugger session ended.
+          started.push(execution.id);
         }
       }
     } finally {
-      this.ownership.finish(key, { executionIds: installed, ok: failure === null });
+      this.ownership.finish(key, { executionIds: started, ok: failure === null });
     }
 
     const injected = executed.filter((entry) => entry.ok === true).map((entry) => entry.name);
     session.injections += 1;
-    this.registry.notePage({ sessionId: session.sessionId, tabId, pageId, url });
+    this.registry.notePage({ sessionId: session.sessionId, tabId, pageId, url: documentUrl });
 
     if (failure !== null) {
       this.note('injection.failed', {
         tabId,
-        url,
+        url: documentUrl,
         pageId,
         documentId,
         script: failure.script ?? null,
         error: failure.error,
         message: failure.message,
-        executed: injected
+        executed: injected,
+        mode: 'bridge'
       });
-      await this.settle(tabId);
       return {
         ok: false,
         error: failure.error,
         message: failure.message,
         pageId,
         tabId,
-        url,
+        url: documentUrl,
         documentId,
         executed
       };
@@ -443,24 +298,184 @@ export class Injector {
 
     this.note('injection.completed', {
       tabId,
-      url,
+      url: documentUrl,
       pageId,
       documentId,
       scripts: injected,
       payload: `${matched.payloadId}@${matched.version}`,
-      subscriptions: installed.length
+      executions: started.length,
+      mode: 'bridge',
+      ify: true,
+      transition: transition ?? null
     });
-    await this.settle(tabId);
     return {
       ok: true,
       pageId,
       tabId,
-      url,
+      url: documentUrl,
       documentId,
       scripts: injected,
-      executions: installed,
-      mode: 'cdp'
+      executions: started,
+      mode: 'bridge'
     };
+  }
+
+  /**
+   * Installs the page facade in the frame's MAIN world.
+   *
+   * `chrome.scripting.executeScript({ func })` serialises this function into the page and calls it, which is
+   * how the IIFE the facade used to be gets there without `Runtime.evaluate` and without a debugger.
+   */
+  async installFacade({ tabId, frameId, session, matched, documentId, documentUrl }) {
+    const scripting = this.bridge.scripting;
+    if (!scripting?.executeScript) {
+      return { ok: false, error: ERRORS.bridge_unavailable, message: 'this browser exposes no scripting API' };
+    }
+
+    const config = {
+      // The PUBLIC execution id is the local server's run id; `token` is this runtime's own handle on ONE
+      // script of ONE document, and it is what attributes a request precisely.
+      executionId: session.executionId ?? null,
+      runId: session.executionId ?? null,
+      token: null,
+      sessionId: session.sessionId,
+      pageId: matched.pageId,
+      bridge: true,
+      resolve: RESOLVE,
+      deliver: '__ifyDeliver',
+      pageMark: '__ifyPage',
+      workerMark: '__ifyWorker',
+      events: matched.manifest.events(),
+      variables: matched.manifest.variables().map((entry) => entry.path),
+      timeoutMs: 60000,
+      context: {
+        extensionId: this.registry.extensionId ?? null,
+        sessionId: session.sessionId,
+        payloadId: matched.payloadId ?? null,
+        payloadVersion: matched.version ?? null,
+        tabId: Number(tabId),
+        frameId: String(frameId),
+        documentId,
+        url: documentUrl,
+        pageId: matched.pageId ?? null
+      }
+    };
+
+    let results = null;
+    try {
+      results = await scripting.executeScript({
+        target: { tabId: Number(tabId), frameIds: [Number(frameId)] },
+        world: 'MAIN',
+        func: Facade.bootstrap,
+        args: [config]
+      });
+    } catch (error) {
+      this.log('facade-failed', `tab=${tabId} ${error?.message ?? error}`);
+      return {
+        ok: false,
+        error: ERRORS.bridge_unavailable,
+        message: `the page refused the IFY facade: ${error?.message ?? error}`
+      };
+    }
+
+    const value = Array.isArray(results) ? results[0]?.result ?? null : null;
+    if (!value || value.ok !== true) {
+      return {
+        ok: false,
+        error: ERRORS.bridge_unavailable,
+        message: String(value?.message ?? 'the page refused the IFY facade').slice(0, 400)
+      };
+    }
+    this.log('facade-installed', `tab=${tabId} frame=${frameId} page=${matched.pageId} url=${documentUrl}`);
+    return { ok: true, installed: value.installed ?? 'new' };
+  }
+
+  /**
+   * Runs ONE payload script in the frame's MAIN world and returns its verdict.
+   *
+   * Chrome AWAITS the promise an injected function returns (measured in this project's own probe), so the
+   * verdict here is the script's real outcome: its return value, or the code of the error it threw.
+   */
+  async runScript({ tabId, frameId, session, matched, execution }) {
+    const scripting = this.bridge.scripting;
+    if (!scripting?.executeScript) {
+      return { ok: false, code: ERRORS.bridge_unavailable, message: 'this browser exposes no scripting API' };
+    }
+    if (!isText(execution.script)) {
+      return { ok: false, code: ERRORS.script_missing, message: 'the script has no source' };
+    }
+
+    const entry = matched.scripts.find((candidate) => candidate.name === execution.script) ?? null;
+    if (!entry || !isText(entry.source)) {
+      return { ok: false, code: ERRORS.script_missing, message: `the payload carries no source for "${execution.script}"` };
+    }
+
+    const state = {
+      executionId: session.executionId ?? null,
+      runId: session.executionId ?? null,
+      token: execution.id,
+      sessionId: session.sessionId,
+      pageId: matched.pageId,
+      bridge: true,
+      context: {
+        extensionId: this.registry.extensionId ?? null,
+        sessionId: session.sessionId,
+        payloadId: matched.payloadId ?? null,
+        payloadVersion: matched.version ?? null,
+        tabId: Number(tabId),
+        frameId: String(frameId),
+        documentId: execution.documentId,
+        url: execution.url,
+        pageId: matched.pageId ?? null
+      }
+    };
+
+    let timer = null;
+    const timeout = new Promise((resolveSlow) => {
+      timer = setTimeout(() => {
+        resolveSlow({
+          ok: false,
+          code: ERRORS.script_failed,
+          message: `the script did not finish in ${SCRIPT_TIMEOUT_MS} ms`
+        });
+      }, SCRIPT_TIMEOUT_MS);
+      timer?.unref?.();
+    });
+
+    try {
+      const results = await Promise.race([
+        scripting.executeScript({
+          target: { tabId: Number(tabId), frameIds: [Number(frameId)] },
+          world: 'MAIN',
+          func: Facade.run,
+          args: [{ source: entry.source, name: entry.name, state }]
+        }),
+        timeout
+      ]);
+      const verdict = Array.isArray(results) ? results[0]?.result ?? null : null;
+      if (!verdict || typeof verdict !== 'object') {
+        return { ok: false, code: ERRORS.script_failed, message: 'the script reported no verdict' };
+      }
+      if (!verdict.ok) {
+        return { ok: false, code: verdict.code ?? ERRORS.script_failed, message: verdict.message ?? null };
+      }
+      /**
+       * THE SCRIPT IS DONE, SO ITS CDP SESSION IS GIVEN BACK unless the payload asked for events that are
+       * still live. The debugger therefore follows the WORK, not the document: a payload that used CDP for a
+       * moment leaves no session behind, and one that subscribed keeps exactly what it is still listening to.
+       */
+      await this.releaseCdp(execution);
+      return { ok: true, value: verdict.value ?? null };
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      return {
+        ok: false,
+        code: /no frame|frame with id/i.test(message) ? ERRORS.frame_unavailable : ERRORS.script_failed,
+        message
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** The next internal execution id. It is NOT the server's run id; `runId` carries that. */
@@ -469,208 +484,38 @@ export class Injector {
     return `RUN-${session.sessionId}-${pageId ?? 'page'}-${script}-${this.seq}`;
   }
 
-  /**
-   * Installs the page facade and the CDP binding.
-   *
-   * The binding is Chrome's (`Runtime.addBinding`), so the page can call the worker and the worker can call
-   * the page — without a content script, without `chrome.runtime` in the page, and without a second
-   * transport that would need its own correlation rules.
-   */
-  async facade({ tabId, frameId, session, matched, url, contextId, cdpSession }) {
+  /** Gives one execution's CDP session back when it is not using it (its script returned). */
+  async releaseCdp(execution) {
+    const entry = this.runtimes.get(execution?.id ?? '');
+    if (!entry || entry.execution.ended === true) return { ok: true, detached: false };
     try {
-      await this.engine.binding(tabId, BINDING, cdpSession);
+      return await entry.runtime.releaseCdpIfIdle();
     } catch (error) {
-      return {
-        ok: false,
-        error: error?.code ?? ERRORS.bridge_unavailable,
-        message: `the CDP binding could not be installed: ${error?.message ?? error}`
-      };
-    }
-
-    const config = {
-      executionId: session.executionId ?? null,
-      sessionId: session.sessionId,
-      pageId: matched.pageId,
-      binding: BINDING,
-      resolve: RESOLVE,
-      deliver: '__ifyDeliver',
-      events: matched.manifest.events(),
-      variables: matched.manifest.variables().map((entry) => entry.path),
-      timeoutMs: 60000,
-      // THE WHOLE CONTEXT the payload sees: the worker knows it, the page must not have to guess it.
-      context: {
-        extensionId: this.registry.extensionId ?? null,
-        payloadId: matched.payloadId ?? null,
-        payloadVersion: matched.version ?? null,
-        tabId: Number(tabId),
-        frameId: isText(frameId) ? frameId : String(frameId),
-        pageId: matched.pageId ?? null
-      }
-    };
-
-    const answer = await this.engine.send(
-      tabId,
-      'Runtime.evaluate',
-      {
-        expression: Facade.source(config),
-        contextId,
-        returnByValue: true,
-        awaitPromise: false,
-        userGesture: false
-      },
-      cdpSession
-    );
-
-    const value = answer?.result?.value ?? null;
-    if (answer?.exceptionDetails || value?.ok !== true) {
-      const message =
-        answer?.exceptionDetails?.exception?.description ?? value?.message ?? 'the IFY facade was refused';
-      return { ok: false, error: ERRORS.bridge_unavailable, message: String(message).slice(0, 400) };
-    }
-    this.log('facade-installed', `tab=${tabId} frame=${frameId} page=${matched.pageId} url=${url}`);
-    return { ok: true, installed: value.installed ?? 'new' };
-  }
-
-  /**
-   * The fallback for a tab another debugger already owns (DevTools open).
-   *
-   * It runs the SAME manifest scripts in the page's MAIN world through `chrome.scripting`, and it reports
-   * that the IFY bridge is unavailable in this mode — a payload that only touches the DOM still works, and
-   * one that calls IFY gets a clear `bridge_unavailable` instead of a silent no-op.
-   */
-  async fallback({ tabId, frameId, url, session, reason }) {
-    const matched = await this.sync.match(url);
-    if (matched.ok !== true) return { ...matched, ignored: matched.error === 'page_not_found' };
-    if (!this.tabs?.chrome?.scripting && !globalThis.chrome?.scripting) {
-      return refusal(reason ?? ERRORS.debugger_unavailable, 'no browser control is available for this tab');
-    }
-
-    const scripting = this.tabs?.chrome?.scripting ?? globalThis.chrome?.scripting;
-    const key = Ownership.key({ tabId, frameId, documentId: `scripting:${url}`, url, pageId: matched.pageId });
-    const claim = this.ownership.begin(key);
-    if (claim.ok !== true) return { ok: true, duplicate: true, pageId: matched.pageId, url };
-
-    const executed = [];
-    let failure = null;
-    try {
-      for (const entry of matched.scripts) {
-        let results = null;
-        try {
-          results = await scripting.executeScript({
-            target: { tabId: Number(tabId), frameIds: [Number(frameId)] },
-            world: 'MAIN',
-            func: executeSource,
-            args: [{ source: entry.source, name: entry.name }]
-          });
-        } catch (error) {
-          failure = { error: ERRORS.script_failed, message: String(error?.message ?? error), script: entry.name };
-          executed.push({ name: entry.name, ok: false, message: failure.message });
-          break;
-        }
-        const verdict = Array.isArray(results) ? results[0]?.result : null;
-        if (!verdict || verdict.ok !== true) {
-          failure = {
-            error: ERRORS.script_failed,
-            message: verdict?.message ?? 'the script did not report a result',
-            script: entry.name
-          };
-          executed.push({ name: entry.name, ok: false, message: failure.message });
-          break;
-        }
-        executed.push({ name: entry.name, ok: true });
-      }
-    } finally {
-      this.ownership.finish(key, { executionIds: [], ok: failure === null });
-    }
-
-    const scripts = executed.filter((entry) => entry.ok === true).map((entry) => entry.name);
-    if (failure !== null) {
-      this.note('injection.failed', {
-        tabId: Number(tabId),
-        url,
-        pageId: matched.pageId,
-        error: failure.error,
-        message: failure.message,
-        mode: 'scripting',
-        reason: reason ?? null
-      });
-      return { ok: false, ...failure, pageId: matched.pageId, tabId: Number(tabId), url, executed, mode: 'scripting' };
-    }
-
-    session.injections += 1;
-    this.registry.notePage({ sessionId: session.sessionId, tabId: Number(tabId), pageId: matched.pageId, url });
-    this.note('injection.completed', {
-      tabId: Number(tabId),
-      url,
-      pageId: matched.pageId,
-      scripts,
-      mode: 'scripting',
-      ify: false,
-      reason: reason ?? null
-    });
-    return { ok: true, pageId: matched.pageId, tabId: Number(tabId), url, scripts, mode: 'scripting', ify: false };
-  }
-
-  /** Delivers one CDP event to the page handler that subscribed to it. */
-  async deliver(execution, tag, method, params) {
-    if (!execution || execution.ended === true) return { ok: false, error: ERRORS.execution_stale };
-    const expression =
-      'window.__ifyDeliver' +
-      '(' +
-      JSON.stringify(String(tag)) +
-      ', ' +
-      JSON.stringify(String(method)) +
-      ', ' +
-      JSON.stringify(isPlain(params) ? params : {}) +
-      ')';
-    try {
-      return await this.engine.send(
-        execution.tabId,
-        'Runtime.evaluate',
-        { expression, contextId: execution.contextId, returnByValue: true },
-        this.targets.session(execution.tabId, execution.frameId)?.sessionId ?? null
-      );
-    } catch (error) {
-      this.log('deliver-failed', `${tag} ${method}: ${error?.message ?? error}`);
-      return { ok: false, error: error?.code ?? ERRORS.execution_stale };
+      this.log('cdp-release-failed', `${execution.id}: ${error?.message ?? error}`);
+      return { ok: false, error: ERRORS.cdp_detached };
     }
   }
 
-  /** Resolves one page-side promise (`window.__ifyResolve(id, result)`). */
-  async resolve(entry, id, result) {
-    const execution = entry?.execution;
-    if (!execution || execution.ended === true) return { ok: false, error: ERRORS.execution_stale };
-    const expression =
-      'window.' + RESOLVE + '(' + JSON.stringify(String(id)) + ', ' + JSON.stringify(result ?? {}) + ')';
-    try {
-      return await this.engine.send(
-        execution.tabId,
-        'Runtime.evaluate',
-        { expression, contextId: execution.contextId, returnByValue: true },
-        this.targets.session(execution.tabId, execution.frameId)?.sessionId ?? null
-      );
-    } catch (error) {
-      this.log('resolve-failed', `${id}: ${error?.message ?? error}`);
-      return { ok: false, error: error?.code ?? ERRORS.execution_stale };
-    }
-  }
+  // ---- page requests ------------------------------------------------------------
 
   /**
    * Finds the live runtime a page request belongs to.
    *
-   * BOTH facts must match: the CDP execution context the binding arrived from, and the run id the page
-   * claims. A request from a destroyed context, or one naming another run, resolves to nothing.
+   * BOTH facts must match: the DOCUMENT the Port belongs to (Chrome reported it on the Port) and the token
+   * the facade claims for the script that is asking. A request from a replaced document, or one naming
+   * another script's token, resolves to nothing — that is the stale-document protection, and it is not
+   * weakened here: a request can only ever reach an execution of ITS OWN document.
    */
-  find({ executionId = null, contextId = null, sessionId = null } = {}) {
+  find({ executionId = null, token = null, sessionId = null, documentId = null } = {}) {
     for (const entry of this.runtimes.values()) {
       const execution = entry.execution;
       if (!execution || execution.ended === true) continue;
-      if (contextId !== null && contextId !== undefined && execution.contextId !== contextId) continue;
-      if (sessionId !== null && sessionId !== undefined && sessionId !== '' && execution.sessionId !== sessionId) continue;
-      if (executionId !== null && executionId !== undefined && executionId !== '') {
-        const run = execution.runId ?? execution.id;
-        if (run !== executionId) continue;
-      }
+      if (documentId && execution.documentId && execution.documentId !== documentId) continue;
+      if (executionId && (execution.runId ?? execution.id) !== executionId) continue;
+      if (sessionId && execution.sessionId !== sessionId) continue;
+      // The token is the precise handle; a facade that has not yet re-bound sends none, and the document
+      // match above is then the attribution.
+      if (token && execution.id !== token) continue;
       return entry;
     }
     return null;
@@ -679,12 +524,23 @@ export class Injector {
   /**
    * Serves one page request: validate the context, run the IFY interface, answer the page.
    *
-   * @param {object} input - `{ id, executionId, sessionId, contextId, use, payload }`
+   * @param {object} input - `{ id, executionId, token, sessionId, documentId, use, payload, session }`
    */
   async handle(input = {}) {
     const entry = this.find(input);
     if (!entry) {
-      return { ok: false, code: ERRORS.execution_stale, message: 'this request does not belong to a live execution' };
+      /**
+       * THE PAGE IS STILL ANSWERED. A request that cannot be attributed to a live execution belongs to a
+       * document that is gone (a navigation, an ended session), and its promise is settled with
+       * `execution_stale` over the SAME bridge it arrived on — no timeout, no silence.
+       */
+      const outcome = {
+        ok: false,
+        code: ERRORS.execution_stale,
+        message: 'this request does not belong to a live execution'
+      };
+      await this.answer(input, outcome);
+      return outcome;
     }
 
     let outcome = null;
@@ -694,40 +550,88 @@ export class Injector {
     } catch (error) {
       outcome = {
         ok: false,
-        code: error?.code ?? 'request_refused',
+        code: error?.code ?? ERRORS.request_failed,
         message: error?.message ?? 'the request was refused'
       };
     }
 
-    // The page's promise is settled in its OWN context, so two documents never share an answer.
-    await this.resolve(entry, input.id, outcome);
+    await this.answer(input, outcome);
     return outcome;
   }
 
-  /**
-   * Gives a lease back when nothing on the tab still needs it.
-   *
-   * A CDP subscription keeps the target attached; when the last one ends, the injector's `Runtime`
-   * acquisition is released and the debugger detaches. That is what stops CDP monitoring from becoming
-   * unconditional background activity.
-   */
-  async settle(tabId) {
-    const id = Number(tabId);
-    const held = [...this.runtimes.values()].some(
-      (entry) =>
-        entry.execution.tabId === id && entry.execution.ended !== true && entry.execution.subscriptions.size > 0
-    );
-    if (held) return { ok: true, held: true };
-    // Another injection on this tab is still running: its settle owns the release, so this one must not
-    // detach the debugger underneath it.
-    if (this.ownership.busy(id)) return { ok: true, held: true, busy: true };
+  /** Settles one page-side promise over the bridge the request arrived on. */
+  async answer(input, outcome) {
+    const session = input?.session ?? this.bridge?.session({ tabId: Number(input?.tabId), frameId: 0 });
+    if (!session) return { ok: false, error: ERRORS.execution_stale };
+    return this.bridge.send(session, { kind: KINDS.answer, id: input?.id ?? null, result: outcome ?? {} });
+  }
 
-    await this.domains.release(`inject:${id}`, id, 'Runtime');
-    if (this.leases.has(id)) {
-      this.leases.delete(id);
-      await this.engine.release(id, { reason: 'inject' });
+  /** Delivers one CDP event to the page handler that subscribed to it. No CDP call is made here. */
+  async deliver(execution, tag, method, params) {
+    if (!execution || execution.ended === true) return { ok: false, error: ERRORS.execution_stale };
+    const session = this.bridge?.session({
+      tabId: execution.tabId,
+      frameId: Number(execution.frameId) || 0,
+      documentId: execution.documentId
+    });
+    if (!session) {
+      this.log('deliver-failed', `${tag} ${method}: no live page bridge`);
+      return { ok: false, error: ERRORS.execution_stale };
     }
-    return { ok: true, held: false };
+    return this.bridge.send(session, {
+      kind: KINDS.event,
+      tag: String(tag),
+      method: String(method),
+      params: isPlain(params) ? params : {}
+    });
+  }
+
+  /** Settles one page-side DOM operation (a `domResult` message). */
+  result(message) {
+    return this.frame?.settle?.(message?.id ?? null, message?.result ?? null) === true;
+  }
+
+  // ---- lifecycle ----------------------------------------------------------------
+
+  /** Ends ONE execution and everything it owned. */
+  async end(id, reason = 'execution_ended') {
+    const key = String(id);
+    const entry = this.runtimes.get(key);
+    if (!entry) return false;
+    this.runtimes.delete(key);
+    this.registry.drop(entry.execution.id);
+    this.frame?.release?.(entry.execution.id);
+    try {
+      await entry.runtime.dispose(reason);
+    } catch (error) {
+      this.log('dispose-failed', `${key}: ${error?.message ?? error}`);
+    }
+    entry.execution.dispose(reason);
+    return true;
+  }
+
+  /**
+   * Ends the executions of a DOCUMENT that a new document replaced.
+   *
+   * A frame that navigated is a new document: the old document's runs cannot be served any more (their Port
+   * is gone), and leaving them registered would let a stale id resolve against the new page. Executions of
+   * the SAME document are untouched, which is what keeps a live payload alive across a repeated signal.
+   */
+  async supersede({ tabId, frameId, documentId, url = null }) {
+    const ended = [];
+    for (const [id, entry] of [...this.runtimes.entries()]) {
+      const execution = entry.execution;
+      if (execution.tabId !== Number(tabId)) continue;
+      if (String(execution.frameId) !== String(frameId)) continue;
+      if (documentId && execution.documentId) {
+        if (execution.documentId === documentId) continue;
+      } else if (url && execution.url && execution.url === url) {
+        continue;
+      }
+      ended.push(id);
+    }
+    for (const id of ended) await this.end(id, 'document_replaced');
+    return ended;
   }
 
   /** Ends everything this injector holds for one tab (the tab closed, or was replaced). */
@@ -736,46 +640,55 @@ export class Injector {
     // A CLOSED TAB'S QUEUE SLOT IS DROPPED. Chrome reuses tab ids, so a promise left for a tab that is gone
     // would make the next tab with that id wait on a run nobody will ever finish.
     this.queue.delete(id);
-    for (const [key, entry] of [...this.runtimes.entries()]) {
+    for (const entry of [...this.runtimes.values()]) {
       if (entry.execution.tabId !== id) continue;
-      await entry.runtime.dispose('target_closed');
-      this.runtimes.delete(key);
-      this.registry.drop(key);
+      await this.end(entry.execution.id, 'target_closed');
     }
     this.ownership.purge(id);
-    this.leases.delete(id);
     this.domains.purge(id);
     this.targets.forget(id);
     this.registry.unclaim(id);
-    await this.engine.detach(id);
+    this.bridge?.forget?.(id);
+    this.frame?.release?.();
+    await this.engine.targetClosed(id);
     return { ok: true };
   }
 
-  /** Ends every runtime of one session (CONTROL `stop` for that session) and releases its leases. */
+  /**
+   * Ends every runtime of one session (CONTROL `stop` for that session).
+   *
+   * The DOCUMENT outlives the session, so the tab's claim and the bridge's Port are not touched by the
+   * payload's execution ending; but a session that ends takes its claim on a document with it, so the
+   * document may be injected again by the next session that owns that tab. Without that, a stop followed by
+   * a start on the same page would report `duplicate` and run nothing.
+   */
   async revoke(sessionId) {
+    const ended = [];
     const tabs = new Set();
-    for (const [key, entry] of [...this.runtimes.entries()]) {
+    for (const entry of [...this.runtimes.values()]) {
       if (entry.execution.sessionId !== String(sessionId ?? '')) continue;
       tabs.add(entry.execution.tabId);
-      await entry.runtime.dispose('session_ended');
-      this.runtimes.delete(key);
-      this.registry.drop(key);
+      await this.end(entry.execution.id, 'session_ended');
+      ended.push(entry.execution.id);
     }
-    for (const tabId of tabs) await this.settle(tabId);
-    return { ok: true, ended: tabs.size };
+    for (const tabId of tabs) {
+      const shared = [...this.runtimes.values()].some((entry) => entry.execution.tabId === tabId);
+      if (shared) continue;
+      this.ownership.purge(tabId);
+      // A relay with no execution to serve has no purpose, and a live Port keeps this worker awake.
+      this.bridge?.forget?.(tabId);
+    }
+    return { ok: true, ended: ended.length, tabs: [...tabs] };
   }
 
   /** Ends every runtime (a stop). */
   async reset(reason = 'runtime_stopped') {
-    for (const [key, entry] of [...this.runtimes.entries()]) {
-      await entry.runtime.dispose(reason);
-      this.runtimes.delete(key);
-      this.registry.drop(key);
-    }
+    for (const id of [...this.runtimes.keys()]) await this.end(id, reason);
     this.ownership.reset();
-    this.leases.clear();
     this.queue.clear();
-    await this.engine.detachAll();
+    this.bridge?.reset?.();
+    this.frame?.release?.();
+    await this.engine.detachAll(reason);
     return { ok: true };
   }
 
@@ -783,30 +696,10 @@ export class Injector {
   state() {
     return {
       last: this.last,
-      leases: [...this.leases],
       executions: [...this.runtimes.keys()],
-      ownership: this.ownership.state()
-    };
-  }
-}
-
-/**
- * THE IN-PAGE EXECUTOR for the scripting fallback. Self-contained on purpose: `chrome.scripting` serialises
- * this function's source into the page, so it may reference nothing outside itself.
- */
-async function executeSource({ source, name }) {
-  try {
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    // eslint-disable-next-line no-new-func
-    const run = new AsyncFunction(source);
-    await run();
-    return { ok: true, name };
-  } catch (error) {
-    return {
-      ok: false,
-      name,
-      message: String(error?.message ?? error).slice(0, 400),
-      code: typeof error?.code === 'string' ? error.code : 'script_failed'
+      ownership: this.ownership.state(),
+      bridge: this.bridge?.state?.() ?? null,
+      frame: this.frame?.state?.() ?? null
     };
   }
 }

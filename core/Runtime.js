@@ -14,7 +14,7 @@
 
 import { Config } from './Config.js';
 import { Registry } from './Registry.js';
-import { BINDING, CONTROL, ENDPOINTS, ERRORS, EVENT, PAYLOAD, envelope, uid } from './Protocol.js';
+import { BRIDGE, CONTROL, ENDPOINTS, ERRORS, EVENT, KINDS, PAYLOAD, envelope, uid } from './Protocol.js';
 import { isPlain, isText } from './Errors.js';
 import { Socket } from '../transport/Socket.js';
 import { Router } from '../transport/Router.js';
@@ -25,6 +25,8 @@ import { Store } from '../payload/Store.js';
 import { Sync } from '../payload/Sync.js';
 import { Dispatcher } from '../events/Dispatcher.js';
 import { Injector } from '../inject/Injector.js';
+import { Bridge } from '../bridge/Bridge.js';
+import { Frame } from '../bridge/Frame.js';
 import { Tabs } from '../browser/Tabs.js';
 import { Page } from '../browser/Page.js';
 import { Proxy as ProxyAdapter } from '../browser/Proxy.js';
@@ -72,6 +74,12 @@ export class Runtime {
     this.domains = new Domains({ engine: this.engine, log: this.log });
     this.tabs = new Tabs({ chrome, log: this.log });
     this.page = new Page({ engine: this.engine, targets: this.targets, tabs: this.tabs, log: this.log });
+    /**
+     * THE PAGE LANE — the relay registry and the page adapter. Neither can reach `chrome.debugger`: the
+     * bridge holds Ports, the frame holds DOM-over-the-bridge and a navigation consumer it must release.
+     */
+    this.bridge = new Bridge({ chrome, log: this.log });
+    this.frame = new Frame({ bridge: this.bridge, page: this.page, engine: this.engine, log: this.log });
     this.proxies = new ProxyAdapter({ chrome, log: this.log });
     this.store = new Store({ config: this.config });
     this.sync = new Sync({ store: this.store, log: this.log });
@@ -96,6 +104,8 @@ export class Runtime {
       domains: this.domains,
       tabs: this.tabs,
       page: this.page,
+      frame: this.frame,
+      bridge: this.bridge,
       proxy: this.proxies,
       dispatcher: this.dispatcher,
       log: this.log
@@ -105,8 +115,21 @@ export class Runtime {
       chrome,
       onNavigate: (event) => this.injector.run(event),
       onRemoved: (tabId) => this.injector.forget(tabId),
-      onDetach: ({ tabId }) => {
-        this.registry.executionsIn(tabId).forEach((execution) => execution.dispose('debugger_detached'));
+      /**
+       * A DEBUGGER DETACH IS A CDP EVENT, NOT AN EXECUTION EVENT.
+       *
+       * Chrome dropped the session (DevTools opened, the tab crashed). The CDP state of that target is
+       * invalidated — domains, listeners and pending commands — and PAYLOAD EXECUTIONS ARE UNTOUCHED: a
+       * payload's run belongs to its document, and a debugger that went away must not take the runtime's
+       * IFY context with it. A later `IFY.cdp` call attaches again.
+       */
+      onDetach: ({ tabId, reason = null, expected = false }) => {
+        this.domains.purge(Number(tabId));
+        this.targets.forget(Number(tabId));
+        this.log(
+          expected ? 'cdp.state.purged' : 'cdp.invalidated',
+          `tab=${tabId} reason=${reason ?? '-'} executions=${this.registry.executionsIn(Number(tabId)).length}`
+        );
       },
       filter: (url) => this.sync.interesting(url),
       log: this.log
@@ -116,7 +139,6 @@ export class Runtime {
     this.state = 'idle';
     this.started = null;
     this.installed = false;
-    this.unbindBinding = null;
   }
 
   // ---- lifecycle ---------------------------------------------------------------
@@ -132,17 +154,33 @@ export class Runtime {
     this.observer.bind(this.engine);
 
     /**
-     * THE PAGE → WORKER CHANNEL.
+     * THE PAGE → WORKER CHANNEL, and it holds no debugger.
      *
-     * `Runtime.addBinding` makes the page call this function; CDP reports the call with the
-     * `executionContextId` it came from. That id — not anything the page wrote — is what identifies the
-     * execution, so a page cannot borrow another document's context by claiming its id.
+     * The relay injected by the Injector connects a `chrome.runtime.Port`; Chrome fills in `port.sender` with
+     * the tab, the frame and the DOCUMENT the message came from. That triple — not anything the page wrote —
+     * is what identifies the execution, and it is why a payload runs and talks to the runtime with the
+     * debugger detached.
      */
-    this.unbindBinding = this.engine.onEvent((event) => {
-      if (event.method !== 'Runtime.bindingCalled') return;
-      if (event.params?.name !== BINDING) return;
-      this.binding(event).catch((error) => this.log('binding-failed', error?.message ?? String(error)));
+    this.bridge.handle({
+      onMessage: (session, message) => {
+        this.pageMessage(session, message).catch((error) =>
+          this.log('page-message-failed', error?.message ?? String(error))
+        );
+      },
+      onDisconnect: (session) => {
+        // A document that is gone (or a worker that was suspended; the relay reconnects). Executions are
+        // NOT ended here: a document's lifetime is decided by navigation and target closure.
+        this.log('bridge.closed', `tab=${session.tabId} frame=${session.frameId}`);
+      }
     });
+
+    if (this.chrome?.runtime?.onConnect) {
+      this.chrome.runtime.onConnect.addListener((port) => {
+        if (port?.name !== BRIDGE.port) return;
+        const session = this.bridge.bind(port);
+        if (!session) this.log('bridge.refused', 'a port with no tab was ignored');
+      });
+    }
 
     this.router
       .on(ENDPOINTS.control, CONTROL.start, (message) => this.onStart(message))
@@ -312,30 +350,35 @@ export class Runtime {
   }
 
   /**
-   * One page request (`Runtime.bindingCalled`).
+   * One message from a page, over the bridge.
    *
-   * The context id comes from CDP, so it cannot be forged; the run id in the payload is compared to the
-   * execution that context belongs to, so a page cannot address another document's runtime even if it
-   * guesses ids.
+   * The document it belongs to comes from `port.sender` (tab, frame, document id) — never from the page. The
+   * run id and the token the facade names are compared against the LIVE execution registry, so a page cannot
+   * address another document's runtime even if it guesses ids.
    */
-  async binding(event) {
-    const contextId = event.params?.executionContextId ?? null;
-    let input = null;
-    try {
-      input = JSON.parse(String(event.params?.payload ?? '{}'));
-    } catch {
-      return { ok: false, code: ERRORS.invalid_request, message: 'a page request must be JSON' };
+  async pageMessage(session, message) {
+    if (message.kind === KINDS.domResult) {
+      this.frame.settle(message.id ?? null, message.result ?? null);
+      return { ok: true };
     }
-    if (!isPlain(input) || !isText(input.id) || !isText(input.use)) {
+    if (message.kind !== KINDS.request) {
+      // `ready` (and anything a later relay version adds) is information, not a request.
+      return { ok: true, ignored: true };
+    }
+    if (!isText(message.id) || !isText(message.use)) {
       return { ok: false, code: ERRORS.invalid_request, message: 'a page request needs an id and a use' };
     }
     return this.injector.handle({
-      id: input.id,
-      executionId: input.executionId ?? null,
-      sessionId: input.sessionId ?? null,
-      contextId,
-      use: input.use,
-      payload: isPlain(input.payload) ? input.payload : {}
+      id: message.id,
+      executionId: isText(message.executionId) ? message.executionId : null,
+      token: isText(message.token) ? message.token : null,
+      sessionId: isText(message.sessionId) ? message.sessionId : null,
+      documentId: session.documentId ?? null,
+      tabId: session.tabId,
+      frameId: session.frameId,
+      session,
+      use: message.use,
+      payload: isPlain(message.payload) ? message.payload : {}
     });
   }
 
@@ -592,6 +635,7 @@ export class Runtime {
       registry: this.registry.state(),
       router: this.router.state(),
       dispatcher: this.dispatcher.state(),
+      bridge: this.bridge.state(),
       debugger: this.engine.state(),
       domains: this.domains.state(),
       targets: this.targets.state(),

@@ -54,7 +54,11 @@ export class Execution {
     this.contextId = null;
     this.startedAt = new Date().toISOString();
     this.endedAt = null;
-    this.state = 'running';
+    /**
+     * THE PHASE, not `state`: `state()` is this class's report method, and a property named `state` would
+     * shadow it — which is exactly how a status snapshot broke once every live execution was kept.
+     */
+    this.phase = 'running';
     this.reason = null;
     /** CDP method -> disposer, owned by this execution alone. */
     this.subscriptions = new Map();
@@ -86,7 +90,7 @@ export class Execution {
 
   /** Whether it has ended. */
   get ended() {
-    return this.state !== 'running';
+    return this.phase !== 'running';
   }
 
   /** Registers one subscription disposer under this execution's ownership. */
@@ -125,7 +129,7 @@ export class Execution {
   /** Ends the execution. Idempotent: a second dispose is not a second failure. */
   dispose(reason = 'execution_ended') {
     if (this.ended) return this;
-    this.state = 'ended';
+    this.phase = 'ended';
     this.reason = reason;
     this.endedAt = new Date().toISOString();
     this.release();
@@ -145,7 +149,9 @@ export class Execution {
       documentId: this.documentId,
       contextId: this.contextId,
       url: this.url,
-      started: this.state === 'running',
+      started: this.phase === 'running',
+      endedAt: this.endedAt,
+      phase: this.phase,
       reason: this.reason,
       subscriptions: [...this.subscriptions.keys()],
       domains: [...this.domains.keys()]

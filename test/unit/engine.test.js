@@ -85,10 +85,10 @@ check(last.detached === true, 'releasing the last lease detaches');
 section(3, 'a refusal from Chrome is mapped, never swallowed');
 debuggerState.failAttach = 'Another debugger is already attached to the tab with id: 42';
 const busy = await engine.lease(42);
-check(busy.ok === false && busy.error === 'debugger_busy', 'an occupied tab is debugger_busy');
+check(busy.ok === false && busy.error === 'cdp_attach_failed', 'an occupied tab is cdp_attach_failed');
 debuggerState.failAttach = 'No tab with given id 43.';
 const gone = await engine.lease(43);
-check(gone.ok === false && gone.error === 'target_gone', 'a vanished tab is target_gone');
+check(gone.ok === false && gone.error === 'cdp_target_closed', 'a vanished tab is cdp_target_closed');
 debuggerState.failAttach = null;
 
 section(4, 'a command goes to the right target, or is refused');
@@ -117,7 +117,7 @@ try {
 } catch (error) {
   detachedSend = error;
 }
-check(detachedSend?.code === 'debugger_unavailable', 'a tab with no session is refused');
+check(detachedSend?.code === 'cdp_detached', 'a tab with no session is refused');
 
 section(5, 'listeners belong to an owner');
 const seenA = [];
@@ -169,6 +169,65 @@ check(
   debuggerState.commands.filter((entry) => entry.method === 'Runtime.disable').length === 0,
   'no disable is sent into a dead target'
 );
+
+section(9, 'concurrent acquisitions share ONE attach');
+const attachCalls = [];
+const sharedEngine = new Engine({ chrome: globalThis.chrome });
+const realAttach = globalThis.chrome.debugger.attach;
+globalThis.chrome.debugger.attach = async ({ tabId }) => {
+  attachCalls.push(tabId);
+  // A real attach is asynchronous: two concurrent callers must not both start one.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  debuggerState.attached.add(tabId);
+};
+const [left, right] = await Promise.all([
+  sharedEngine.acquire(51, { owner: 'RUN-A', reason: 'cdp.command' }),
+  sharedEngine.acquire(51, { owner: 'RUN-B', reason: 'cdp.command' })
+]);
+check(left.ok === true && right.ok === true, 'both acquisitions succeeded');
+check(attachCalls.length === 1, 'Chrome was asked to attach exactly once', String(attachCalls.length));
+check(sharedEngine.consumers(51).length === 2, 'and both consumers are recorded');
+const oneGone = await sharedEngine.release(51, { owner: 'RUN-A', reason: 'cdp.command' });
+check(oneGone.detached === false && oneGone.consumers === 1, 'releasing one consumer keeps the session');
+check(debuggerState.attached.has(51) === true, 'so the debugger is still attached for the other one');
+const allGone = await sharedEngine.release(51, { owner: 'RUN-B', reason: 'cdp.command' });
+check(allGone.detached === true, 'the last release detaches');
+check(debuggerState.attached.has(51) === false, 'and Chrome is detached');
+const reattached = await sharedEngine.acquire(51, { owner: 'RUN-A', reason: 'cdp.command' });
+check(reattached.ok === true && attachCalls.length === 2, 'a later request attaches AGAIN');
+await sharedEngine.release(51, { owner: 'RUN-A', reason: 'cdp.command' });
+globalThis.chrome.debugger.attach = realAttach;
+
+section(10, 'an unexpected detach invalidates the session and settles pending commands');
+const detaching = new Engine({ chrome: globalThis.chrome });
+await detaching.acquire(61, { owner: 'RUN-A', reason: 'cdp.command' });
+let pendingError = null;
+const realSend = globalThis.chrome.debugger.sendCommand;
+// A command that never answers: the DETACH is what has to settle it.
+globalThis.chrome.debugger.sendCommand = () => new Promise(() => {});
+const pendingCommand = detaching.send(61, 'Runtime.evaluate', { expression: '1' }, null, 60000).catch((error) => {
+  pendingError = error;
+  return null;
+});
+await new Promise((resolve) => setTimeout(resolve, 10));
+check(detaching.state().commands === 1, 'the command is tracked while it is in flight');
+detaching.unexpected({ tabId: 61 }, 'devtools');
+globalThis.chrome.debugger.sendCommand = realSend;
+await pendingCommand;
+check(pendingError?.code === 'cdp_detached', 'the pending command settled with cdp_detached', String(pendingError?.code));
+check(detaching.attached(61) === false, 'the session is no longer attached');
+check(detaching.state().attached.length === 0, 'and it is not in the state snapshot');
+const afterDetach = await detaching.acquire(61, { owner: 'RUN-A', reason: 'cdp.command' });
+check(afterDetach.ok === true, 'a later request attaches again after the detach');
+await detaching.detachAll();
+
+section(11, 'a closed target is reported as cdp_target_closed');
+const closing = new Engine({ chrome: globalThis.chrome });
+await closing.acquire(71, { owner: 'RUN-A', reason: 'cdp.command' });
+const closed = await closing.targetClosed(71);
+check(closed.ok === true, 'the target close is handled');
+check(closing.attached(71) === false, 'the session is dropped');
+check(debuggerState.attached.has(71) === false, 'and Chrome holds no session for it');
 
 await engine.detachAll();
 console.log(`\n${pass}/${pass + fail} checks passed`);

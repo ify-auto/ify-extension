@@ -27,7 +27,9 @@ Two audiences, one document:
                                   ◀──EVENT─────┘   │  observes tabs / frames / navigation
                                   ──CONTROL────▶   │  matches the manifest
                                                    ▼
-                                     inject (chrome.debugger) ──▶ IFY ──▶ page DOM
+                                     inject (chrome.scripting + page bridge) ──▶ IFY ──▶ page DOM
+                                                        │
+                                                        └── IFY.cdp ──▶ chrome.debugger (on demand)
 ```
 
 ---
@@ -302,8 +304,9 @@ the run, unchanged.
 | `extension.status` | the socket registry | the last status this instance reported |
 
 Four of them are reachable from a page: `variables.get`, `mailbox.get`, `event.send`, `proxy.rotate`.
-`IFY.dom`, `IFY.browser` and `IFY.cdp` never leave the extension — the worker answers them over CDP, in the
-execution's own context.
+`IFY.dom` and `IFY.browser.url` never travel at all — they are performed in the page. `IFY.browser.navigate`
+/ `reload` and `IFY.cdp` never leave the extension: the worker answers them with CDP, acquiring the debugger
+for that execution and releasing it when the payload is done with it.
 
 ### Correlation is the isolation property
 
@@ -373,25 +376,28 @@ a mailbox body or a credential.
 ## 7. IFY — how the runtime reaches a page
 
 ```
-Injector (worker)                          page (main world)
-  ├─ chrome.debugger attach (lease)
-  ├─ Runtime.enable
-  ├─ Runtime.addBinding("__ifyCall")   ─────────────▶  window.__ifyCall  (a CDP binding)
-  ├─ Runtime.evaluate( Facade.source )  ────────────▶  window.IFY = Proxy{…}
-  ├─ Runtime.evaluate( script 1, 2, … ) ────────────▶  a script awaiting IFY.…
-  └─ Runtime.bindingCalled ─────────────────────────◀  { id, use, payload, executionId, sessionId, pageId }
+Injector (worker)                              page
+  ├─ chrome.scripting.executeScript( relay ) ──▶ ISOLATED world: bridge/Relay.js
+  │                                              └─ chrome.runtime.connect → one Port per document
+  ├─ chrome.scripting.executeScript( facade ) ─▶ MAIN world: window.IFY = Proxy{…}
+  ├─ chrome.scripting.executeScript( script ) ─▶ MAIN world: a script awaiting IFY.…
+  └─ Port message ◀─────────────────────────────  { kind: 'request', id, use, payload, executionId, token }
+
+  NO chrome.debugger, NO Runtime.addBinding, NO Runtime.evaluate.
 ```
 
-* `window.IFY` is a **forwarding shell** installed by CDP. It holds no session, no variable, no mailbox and no
-  debugger privilege — it can only call the one binding and settle one promise per request id.
+* `window.IFY` is a **forwarding shell** installed by `chrome.scripting`. It holds no session, no variable, no
+  mailbox and no debugger privilege — it can only post a message and settle one promise per request id.
 * Every decision (capability, allowlist, correlation, cleanup) happens in the worker in `runtime/IFY.js`.
-* The binding call arrives with the CDP `executionContextId` it came from. That id — not anything the page
-  wrote — identifies the execution, so a page cannot borrow another document's runtime by guessing ids.
-* The payload runs through `Runtime.evaluate` with `awaitPromise`, so the script's own `await`s complete before
-  the injector reports. Its return value is kept as the execution's result.
-* If another debugger owns the tab, the injector falls back to `chrome.scripting`: the script runs as an
-  ordinary page script, `IFY` is `undefined`, and the report says `mode: "scripting"`, `ify: false`. It never
-  pretends CDP or IFY is available.
+* The request's identity comes from **Chrome**, not from the page: `port.sender` carries the tab, the frame
+  and the DOCUMENT id, and the facade's `token` names the exact script. A page cannot borrow another
+  document's runtime by guessing ids, and a document that navigated away cannot speak at all — its Port is
+  gone.
+* Chrome **awaits the promise** an injected function returns (measured in this project's probe), so the
+  script's own `await`s complete before the injector reports, and its return value is kept as the result. A
+  script that throws returns a verdict (`{ ok: false, code, message }`), never a silent `undefined`.
+* Another debugger on the tab cannot affect this path: injection does not use the debugger at all. Only
+  `IFY.cdp` can fail, with `cdp_attach_failed`.
 
 ## 8. The IFY API a payload script writes against
 
@@ -471,9 +477,10 @@ await IFY.dom.click('#submit');                       // element.click() in the 
 await IFY.dom.wait('#confirmation', 5000);            // { ok, selector, appeared } or a rejection
 ```
 
-Each call is one `Runtime.evaluate` against **this execution's** `executionContextId`, so a call from one
-document can never touch another's: after a navigation the context is gone and the call fails as
-`execution_stale` instead of acting on the next document with the previous page's identifiers.
+Each call is one DOM operation **in this document**, performed by the page itself with `document`. It never
+travels to the worker, needs no debugger, and cannot touch another document: after a navigation the object it
+belongs to is gone with the document, and a late call on an ended execution is refused `execution_stale`
+instead of acting on the next document with the previous page's identifiers.
 
 They need no manifest capability — a payload already runs in that document, so a DOM query is not a privilege
 escalation. A *trusted* input event is a different thing and does need one: see `IFY.cdp` below.
@@ -561,18 +568,21 @@ document matched  ─▶ execution #1 (script "diagnose") ─▶ returns
                      first failure stops the rest, and the status names the script
 ```
 
-* An execution that asked for nothing ends when its script returns — its subscriptions, domains and pending
-  requests are released at once. Only a live CDP subscription (or an in-flight request) keeps it alive.
-* An execution ends early on: a navigation that replaces the document, `stop` for its session, the tab closing,
-  or its script throwing.
-* After that, every IFY call on that execution rejects with `execution_stale`, and its unanswered requests
-  reject with `execution_ended`. `window.IFY` stays defined (removing a `window` property could break a page
-  that captured it) but the privilege behind it is gone.
+* An execution lives as long as **its document**. When the script returns it stays registered, so a request
+  that arrives afterwards (a timer, a promise chain, a second call) is served — that is what makes sequential
+  `await IFY.…` calls safe.
+* An execution ends when: the document is replaced by a navigation, `stop` for its session, the tab closes, or
+  its script throws. Nothing about the DEBUGGER ends an execution, and ending an execution only releases the
+  CDP ownership that execution held.
+* After that, every IFY call on that execution rejects with `execution_stale` — delivered over the same page
+  bridge, so the payload sees the code instead of waiting out a timeout — and its unanswered requests reject
+  with `execution_ended`. `window.IFY` stays defined (removing a `window` property could break a page that
+  captured it) but the privilege behind it is gone.
 * `IFY.context().executionId` is the **session's** run id (the value the local server minted). Subscriptions
   and CDP ownership are keyed to a per-script execution id inside the worker, which is why two scripts in one
   document cannot release each other's subscriptions even though they see the same run id.
-* Two documents never see each other's data: the binding call is matched to the CDP execution context it came
-  from, and an answer is delivered to the request id that asked.
+* Two documents never see each other's data: the request is attributed to the DOCUMENT its Port belongs to
+  (`port.sender`), and an answer is delivered to the request id that asked.
 
 ## 9. What each `IFY` call actually sends
 
@@ -584,15 +594,16 @@ document matched  ─▶ execution #1 (script "diagnose") ─▶ returns
 | `IFY.event.send(type, data)` | declaration + agreement gate, then asks | `event:request` `use: event.send` |
 | `IFY.proxy.rotate()` | asks which proxy is next, then applies it | `event:request` `use: proxy.rotate` |
 | `IFY.proxy.set/clear` | applies it locally | nothing |
-| `IFY.dom.*` | `Runtime.evaluate` in this execution's context | nothing |
-| `IFY.browser.url/navigate/reload` | `Runtime.evaluate` / `Page.navigate` / `Page.reload` | nothing |
+| `IFY.dom.*` | a DOM operation in this document, performed in the page | nothing |
+| `IFY.browser.url` | read from the page | nothing |
+| `IFY.browser.navigate/reload` | one CDP consumer, `Page.navigate` / `Page.reload`, released | nothing |
 | `IFY.browser.open` | `chrome.tabs.create` | nothing |
-| `IFY.cdp.command` | allowlist + capability + domain acquire, then `sendCommand` | nothing |
+| `IFY.cdp.command` | allowlist + capability + domain acquire + `sendCommand` (attaches on first use) | nothing |
 | `IFY.cdp.on` | capability + domain acquire + listener owned by this execution | nothing |
 | `IFY.cdp.enabled` | asks the Domains registry | nothing |
 
-Only four uses ever leave the browser. Everything else is decided and performed inside the extension — that is
-what keeps debugger privilege out of a page.
+Only four uses ever leave the browser. Everything else is decided and performed inside the extension or in the
+page — that is what keeps debugger privilege out of a page.
 
 ## 10. What the manifest must declare
 
@@ -714,7 +725,7 @@ curl -s -X POST http://127.0.0.1:4319/api/extension/control \
 | 6 | variable resolved | `event:request use=variables.get` → `event:result { value: "…" }` |
 | 7 | application event forwarded | `event:request use=event.send` → `event:result { event, payload }`; the main server records it |
 | 8 | CDP event delivered | `Network.responseReceived` reaches `watch` only, from this tab only |
-| 9 | session stopped | EVENT `status: runtime.stopped`; listeners, domains and the debugger lease released |
+| 9 | session stopped | EVENT `status: runtime.stopped`; executions ended, domains, listeners and the CDP session released |
 | 10 | socket closed | EVENT `status: runtime.disconnected`; `GET /api/extensions` → `online: false` |
 
 ## 12. Errors, timeouts, and a short troubleshooting table
@@ -731,9 +742,13 @@ local server's, unchanged.
 | `unauthorized` | the **session** did not agree to that event type |
 | `execution_stale` / `execution_ended` | the document navigated, the session stopped, the tab closed |
 | `request_timeout` | the local server did not answer in time |
-| `bridge_unavailable` | the page has no IFY bridge (scripting fallback, or no CDP binding) |
-| `debugger_busy` | another debugger owns the tab |
-| `target_gone` / `frame_unavailable` / `context_unavailable` | the target or frame is gone, or Chrome never attached it |
+| `bridge_unavailable` | the page has no live IFY bridge (its relay never connected, or the session stopped) |
+| `cdp_permission_denied` | Chrome refused the debugger for this target (a `chrome://` page, or the permission) |
+| `cdp_attach_failed` | the debugger could not attach (another debugger owns the tab, or the target is not attachable) |
+| `cdp_detached` | the session ended under a command (an external detach); the next `IFY.cdp` call re-attaches |
+| `cdp_target_closed` | the tab or target is gone |
+| `cdp_command_failed` | the command itself failed, or did not answer in time |
+| `frame_unavailable` | the frame is not part of the tab, or Chrome would not inject into it |
 | `script_failed` | the script threw; the status names which one and stops the rest |
 | `duplicate_ignored` | the same message id, or the same document, was already handled |
 | `profile_required`, `data_missing`, `undeclared_variable`, `extension_offline`, `command_uncertain`, … | the **local server's** own codes, passed through |
@@ -751,13 +766,14 @@ local server's, unchanged.
 | symptom | likely cause | check |
 |---|---|---|
 | the panel says OFFLINE while Chrome runs the extension | the socket never authenticated (wrong `serverUrl`, refused id) | `GET /api/extension/runtime`; the options page log |
-| the payload runs but `IFY` is `undefined` | another debugger owns the tab → scripting fallback | `injection.completed` with `mode: "scripting"`, `ify: false` |
+| the payload runs but `IFY` is `undefined` | the facade could not be installed in that frame | `injection.completed`/`injection.failed` carries the reason; the page may refuse a global |
 | nothing is injected on a matching page | the tab is not claimed by a session | `runtime.started` → `tabs`; `GET /api/sessions` |
 | `profile_required` on a variable read | the session has no local profile bound | bind the profile on the session, then CONTROL `config` |
 | `unauthorized` on an event | the type is missing from the session agreement | the active manifest's `schema.events` |
 | `execution_stale` mid-flow | the page navigated under the script | treat navigation as terminal; re-run on the new document |
 | `unsupported_command` for a real CDP method | it is not in the allowlist | section 8.7's table |
-| an iframe never runs the payload | out-of-process iframe Chrome did not auto-attach | `context_unavailable` is reported, never guessed |
+| `cdp_attach_failed` on a real page | another debugger owns the tab | close DevTools; the payload itself keeps working |
+| an iframe never runs the payload | the frame is cross-origin, or Chrome would not inject into it | `frame_unavailable` is reported, never guessed |
 
 ### Do / don't, in one screen
 
@@ -765,9 +781,12 @@ local server's, unchanged.
 * **Do** return a small serialisable value; it becomes the execution's recorded result.
 * **Do** `off()` a CDP subscription you no longer need; the domain follows the last owner.
 * **Do** treat `navigate`/`reload` as the last call of a script.
+* **Do** treat DOM work (`IFY.dom.*`) as ordinary page work: it needs no debugger, no capability and no
+  round trip.
 * **Don't** ask for a variable the manifest does not declare, or an event type the session did not agree to.
 * **Don't** assume `dom.click()` is a trusted gesture — use `IFY.cdp.command('Input.dispatchMouseEvent', …)`.
-* **Don't** subscribe to CDP events "just in case": that is what keeps the debugger attached to the tab.
+* **Don't** subscribe to CDP events "just in case": a live subscription is what keeps the debugger attached to
+  the tab, and a payload that asks for nothing detaches when its script is done.
 * **Don't** expect a non-matching page to run anything, and don't expect the local server to send an inject
   command — it never will.
 
@@ -779,9 +798,10 @@ local server's, unchanged.
 | acknowledgement, results, idempotency | `extension/transport/Router.js` |
 | the lifecycle and the three endpoints | `extension/core/Runtime.js` |
 | the IFY runtime (all decisions) | `extension/runtime/IFY.js` |
-| the page-world shell | `extension/runtime/Facade.js` |
+| the page-world facade (native DOM + bridge transport) | `extension/runtime/Facade.js` |
+| the page ↔ worker lane (relay, Ports, documents) | `extension/bridge/Relay.js`, `extension/bridge/Bridge.js`, `extension/bridge/Frame.js` |
 | EVENT notify / status / request | `extension/events/Dispatcher.js` |
 | matching and injection ownership | `extension/payload/Manifest.js`, `extension/inject/Injector.js` |
-| CDP attachment, allowlist, subscriptions | `extension/cdp/Engine.js`, `extension/cdp/Targets.js`, `extension/cdp/Domains.js` |
+| the CDP lifecycle: consumers, attach/detach, commands, subscriptions | `extension/cdp/Engine.js`, `extension/cdp/Targets.js`, `extension/cdp/Domains.js` |
 | the local side of the socket | `local/src/extension/socket.js` |
 | presence and the panel's data | `local/src/extension/registry.js`, `local/src/app.js` |

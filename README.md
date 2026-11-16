@@ -1,8 +1,13 @@
-# /extension/ — the IFY CDP runtime
+# /extension/ — the IFY browser runtime
 
 This is an **independent browser runtime**. It receives payload manifests and scripts from the IFY local
-server, keeps its own payload state, observes pages, decides when and where the manifest applies, injects
-the payload's scripts through `chrome.debugger`, and exposes the standard `IFY` runtime to them.
+server, keeps its own payload state, observes pages, decides when and where the manifest applies, runs the
+payload's scripts in the page's own world with `chrome.scripting`, and exposes the standard `IFY` runtime to
+them.
+
+**The debugger is optional.** A payload executes, reads the DOM, and calls `IFY.variables`, `IFY.mailbox`,
+`IFY.event` and `IFY.dom` with `chrome.debugger` **detached**. `IFY.cdp` is the only thing that attaches it,
+on the first CDP operation, and it lets go when the payload is done with CDP.
 
 The local server still manages the system — sessions, variables, mailbox, payload verification, accounts —
 but it no longer commands individual page injections. `CONTROL`, `PAYLOAD` and `EVENT` are the only three
@@ -30,7 +35,9 @@ connect ─▶ hello (identity) ─▶ ready ─▶ PAYLOAD package ─▶ CONTR
                                                               │
                      navigation / SPA / frame / new target ◀───┘
                                     │
-                 manifest match ──▶ inject (CDP) ──▶ IFY ──▶ EVENT
+        manifest match ──▶ inject (chrome.scripting + page bridge) ──▶ IFY ──▶ EVENT
+                                    │
+                                    └── IFY.cdp ──▶ chrome.debugger (attached on demand, released after)
 ```
 
 | Responsibility | Where |
@@ -40,30 +47,35 @@ connect ─▶ hello (identity) ─▶ ready ─▶ PAYLOAD package ─▶ CONTR
 | Lifecycle and the three endpoints | `core/Runtime.js` |
 | One WebSocket, heartbeat, reconnection | `transport/Socket.js` |
 | Acknowledgement, results, idempotency | `transport/Router.js` |
-| Debugger attach/detach, commands, events | `cdp/Engine.js` |
+| The page ↔ worker lane (Ports, documents, identity) | `bridge/Bridge.js`, `bridge/Relay.js` |
+| DOM and navigation served to one execution | `bridge/Frame.js` |
+| CDP lifecycle: consumers, attach/detach, commands, events | `cdp/Engine.js` |
 | Targets, frames, loader ids, contexts | `cdp/Targets.js` |
 | Reference-counted domain ownership | `cdp/Domains.js` |
 | Manifest mirror, page matching | `payload/Manifest.js` |
 | Package validation and hashing | `payload/Sync.js` |
 | Autonomous injection and its ownership | `inject/Injector.js`, `inject/Ownership.js` |
 | The IFY runtime class | `runtime/IFY.js` |
-| The page-world shell | `runtime/Facade.js` |
+| The page-world facade (native DOM, bridge transport) | `runtime/Facade.js` |
 | EVENT notifications, requests, status | `events/Dispatcher.js` |
-| Tabs, navigation observation, DOM, proxy | `browser/` |
+| Tabs, navigation observation, proxy, browser-level navigation | `browser/` |
 
 ## What it deliberately does not do
 
 * **No per-page command.** The local server cannot say "inject this script into this page". It says
   "start this session" or "open this url", and the manifest decides what runs.
-* **No unconditional CDP.** Domains are enabled for a live injection lease or an explicit payload
-  subscription, reference-counted per target, and released when the last owner leaves.
+* **No debugger for normal work.** Startup, session start, payload sync, injection and every
+  `IFY.context`/`variables`/`mailbox`/`event`/`dom` call run with the debugger detached.
+* **No permanently attached debugger.** `IFY.cdp` acquires a consumer for the execution, releases it when
+  the payload's script is done with CDP (immediately if it never subscribed), and detaches on the last one.
 * **No raw debugger in a page.** A payload reaches CDP only through `IFY.cdp`, which checks the
   allowlist AND a manifest capability. The page itself only has a forwarding shell.
 * **No payload-owned session.** The page cannot name a session or a run; both come from CONTROL `start`,
-  and a binding call is matched to the CDP execution context it arrived from.
-* **No duplicate execution.** One document (`tab:frame:loaderId:url:page`) is injected once.
+  and a request is attributed to the DOCUMENT its Port belongs to.
+* **No duplicate execution.** One document (`tab:frame:documentId:url:page`) is injected once.
 * **No silent success.** A refusal keeps the local server's own code; an unsupported CDP method is
-  refused by name; the scripting fallback says `mode: "scripting"` and `ify: false` out loud.
+  refused by name; a CDP failure is `cdp_attach_failed` / `cdp_detached` / `cdp_target_closed` /
+  `cdp_command_failed`, never a bare string.
 
 ## The page API
 
@@ -75,18 +87,19 @@ const old   = await IFY.mail.get('from:appointments@example.com');
 
 await IFY.event.send('booking.started', { page: location.href });
 
+await IFY.dom.fill('#email', await IFY.variables.get('email'));   // in the page, no debugger
+await IFY.dom.click('#submit');
+await IFY.browser.navigate('https://example.com/next');           // CDP, one consumer per call
+
 // Optional, and only when the manifest declares "cdp":
 const sub = await IFY.cdp.on('Network.requestWillBeSent', (params) => { … });
 await IFY.cdp.command('Network.getAllCookies');
 sub.off();
-
-await IFY.dom.fill('#email', await IFY.variables.get('email'));
-await IFY.dom.click('#submit');
-await IFY.browser.navigate('https://example.com/next');
 ```
 
 Variables, mailbox and events are **correlated EVENT requests**: the answer is the local server's, and it
-resolves the exact promise that asked. The extension never holds variable or mailbox data.
+resolves the exact promise that asked. The extension never holds variable or mailbox data. DOM and
+`browser.url` never leave the page at all.
 
 The full guide — installing and addressing an instance, driving it with CONTROL over the socket, and every IFY
 call with the exact message it sends — is [`docs/control-and-ify.md`](docs/control-and-ify.md).
@@ -96,7 +109,7 @@ call with the exact message it sends — is [`docs/control-and-ify.md`](docs/con
 
 ```bash
 node test/run-all.js            # every suite that does NOT need Chrome (unit + contract)
-node test/run-all.js unit       # protocol, manifest, payload, router, engine, IFY, facade, injector, runtime
+node test/run-all.js unit       # protocol, manifest, payload, router, engine, bridge, IFY, facade, injector, runtime
 node test/run-all.js contract   # a real listener, a real socket, the real gateway
 node test/run-all.js live       # REAL Chrome: the server-side preflight, then the live suite
 node test/check.js              # every module imports (catches a broken import path)
@@ -110,15 +123,24 @@ node test/check.js              # every module imports (catches a broken import 
 
 * **A service worker and a WebSocket.** Messages reset the worker's idle timer, so the socket's heartbeat
   keeps the worker alive while it is connected; a `chrome.alarms` revival covers a suspension anyway.
-* **`Runtime.addBinding` is the page → worker channel.** It is installed by CDP, arrives with the
-  `executionContextId` it came from, and needs no content script and no `chrome.runtime` in the page.
-* **`Runtime.evaluate` is not subject to the page's CSP.** A payload runs as the page would run it, and
-  `awaitPromise` means a script's own `await`s complete before the injector reports.
-* **`chrome.debugger` is exclusive.** When DevTools (or another extension) owns a tab, `attach` fails and
-  the injector falls back to `chrome.scripting`, which runs the same scripts but cannot carry IFY calls.
-  That difference is reported, never hidden.
-* **The debugger banner follows a lease.** A payload that requests no CDP event ends detached: attach,
-  inject, release.
+* **The page ↔ worker lane is a Port, not CDP.** The Injector injects `bridge/Relay.js` into the ISOLATED
+  world with `chrome.scripting`; it holds a `chrome.runtime.connect` Port and forwards `postMessage` traffic.
+  Chrome fills in `port.sender` with the **tab, frame and document id**, which is what attributes a request.
+* **`chrome.scripting.executeScript` awaits a returned promise** (measured in this project's own probe), so
+  the verdict the Injector reads is the script's real outcome. A rejected promise resolves to `undefined`,
+  which is why the facade returns a verdict object instead of throwing.
+* **A DOM operation is not a privilege.** `IFY.dom.*` and `IFY.browser.url()` run in the page, with
+  `document`, and send no message at all.
+* **`chrome.debugger` is exclusive.** When DevTools (or another extension) owns a tab, `attach` can fail —
+  and a payload no longer cares: it runs anyway, and only `IFY.cdp` reports `cdp_attach_failed`. On the
+  Chrome 157 build measured here, a second client was accepted, which the live suite reports as BLOCKED
+  rather than claiming a failure it did not observe.
+* **A CDP session is stateful.** `DOM.getDocument` returns a node id that only means something in the
+  session that produced it, so the execution's CDP consumer is held for the execution and released when the
+  script is done with CDP. Detaching between two commands of one payload was measured breaking the second.
+* **A relay must be told when to stop.** A Port that reconnects after a deliberate close would keep the
+  worker awake for nothing, so the worker sends `{ kind: 'close' }`, remembers the document as closed, and
+  refuses a late reconnect (a new injection re-opens it).
 
 ## Boundaries this build keeps on purpose
 

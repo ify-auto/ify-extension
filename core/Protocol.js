@@ -82,6 +82,42 @@ export const RESOLVE = '__ifyResolve';
 /** The page-world global a payload script sees. */
 export const FACADE = 'IFY';
 
+/**
+ * THE PAGE BRIDGE — the normal page ↔ worker lane, and it does not involve the debugger.
+ *
+ * A payload runs in the page's MAIN world; the runtime lives in the service worker. They are joined by an
+ * ISOLATED-world relay that the Injector installs with `chrome.scripting`:
+ *
+ *   page (window.postMessage)  ⇄  relay (chrome.runtime Port)  ⇄  worker
+ *
+ * Nothing here can reach `chrome.debugger`: the relay holds a Port, the facade holds a `postMessage` pipe,
+ * and CDP is only ever reached through `IFY.cdp`.
+ */
+export const BRIDGE = Object.freeze({
+  /** The Port name the relay connects with. */
+  port: 'ify-bridge',
+  /** The marker on a page → worker message. */
+  page: '__ifyPage',
+  /** The marker on a worker → page message. */
+  worker: '__ifyWorker',
+  /** The relay's own install guard (ISOLATED world). */
+  relay: '__ifyRelayInstalled',
+  /** The file the Injector injects into the ISOLATED world. */
+  file: 'bridge/Relay.js'
+});
+
+/** The message kinds that travel over the bridge. */
+export const KINDS = Object.freeze({
+  ready: 'ready',
+  request: 'request',
+  answer: 'answer',
+  event: 'event',
+  dom: 'dom',
+  domResult: 'domResult',
+  /** The worker is done with this document (a stop, a tab released): the relay must NOT reconnect. */
+  close: 'close'
+});
+
 /** Stable error codes this runtime produces itself. Everything else is the local server's. */
 export const ERRORS = Object.freeze({
   invalid_message: 'invalid_message',
@@ -109,6 +145,14 @@ export const ERRORS = Object.freeze({
   invalid_event_data: 'invalid_event_data',
   invalid_request: 'invalid_request',
   request_timeout: 'request_timeout',
+  request_failed: 'request_failed',
+  // ---- CDP, as its own subsystem ------------------------------------------------
+  cdp_permission_denied: 'cdp_permission_denied',
+  cdp_attach_failed: 'cdp_attach_failed',
+  cdp_detached: 'cdp_detached',
+  cdp_target_closed: 'cdp_target_closed',
+  cdp_command_failed: 'cdp_command_failed',
+  // ---- legacy aliases, still produced by nothing new but still readable ----------
   debugger_unavailable: 'debugger_unavailable',
   debugger_busy: 'debugger_busy',
   target_gone: 'target_gone',

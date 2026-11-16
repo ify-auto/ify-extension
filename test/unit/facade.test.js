@@ -1,11 +1,13 @@
 /**
- * Unit test: THE PAGE FACADE — the source that is evaluated in the page, run in a sandbox.
+ * Unit test: THE PAGE FACADE — the source that runs in the page, executed in a `vm` sandbox.
  *
- * The facade is generated as SOURCE (it is serialised into `Runtime.evaluate`), so a typo would only appear
- * in a real browser. This test evaluates the exact string in a `vm` context with a stub `window`, and pins
- * the page-side behaviour: `IFY` exists, a request goes through the CDP binding, the answer settles the
- * promise that asked, a variable path is normalized to its declaration, and a mailbox folder becomes a
- * Gmail scope.
+ * The facade is generated as SOURCE and installed by `chrome.scripting`, so a typo would only appear in a
+ * real browser. This test evaluates the exact string against a stub page and pins the page-side contract:
+ *
+ *   - `IFY` exists and a request travels over `postMessage` (the page bridge), NOT over a CDP binding;
+ *   - the answer settles exactly the promise that asked;
+ *   - DOM and the document url are performed IN THE PAGE and send no message at all;
+ *   - a page with no bridge refuses as `bridge_unavailable` instead of pretending.
  *
  * Run with: node test/unit/facade.test.js
  */
@@ -25,26 +27,67 @@ const check = (condition, label, detail = '') => {
 };
 const section = (n, title) => console.log(`\n[${n}] ${title}`);
 
-/** Keeps a promise from becoming an unhandled rejection when a test deliberately never answers it. */
-const ignore = (promise) => {
-  promise.catch(() => {});
-  return promise;
-};
-
 const Facade = await import('../../runtime/Facade.js');
 
-/** A page with the CDP binding installed, the way the engine installs it. */
-function page({ binding = true } = {}) {
-  const calls = [];
-  const window = {};
-  if (binding === true) {
-    window.__ifyCall = (text) => {
-      calls.push(JSON.parse(text));
-    };
-  }
+/** One element good enough for the DOM operations the facade performs. */
+function element(tag, { id = null, text = '', value = '', attributes = {} } = {}) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    id,
+    className: '',
+    innerText: text,
+    textContent: text,
+    value,
+    clicked: 0,
+    events: [],
+    getAttribute: (name) => attributes[name] ?? null,
+    getBoundingClientRect: () => ({ width: 100, height: 20 }),
+    scrollIntoView: () => {},
+    click: () => {
+      node.clicked += 1;
+      node.events.push('click');
+    },
+    dispatchEvent: (event) => {
+      node.events.push(event.type);
+      return true;
+    }
+  };
+  return node;
+}
+
+/** A page with a working postMessage lane and a tiny DOM. */
+function page({ bridge = true } = {}) {
+  const elements = {
+    '#title': element('h1', { text: 'live' }),
+    '#email': element('input', { value: '' }),
+    '#go': element('button', { text: 'go' })
+  };
+  const posted = [];
+  const listeners = [];
+  const document = {
+    documentElement: { tagName: 'HTML' },
+    querySelector: (selector) => elements[selector] ?? null,
+    querySelectorAll: (selector) => (elements[selector] ? [elements[selector]] : [])
+  };
+  const window = {
+    addEventListener: (type, handler) => {
+      if (type === 'message') listeners.push(handler);
+    },
+    postMessage: (message) => posted.push(message)
+  };
   const sandbox = {
     window,
-    location: { href: 'https://morocco.blsinternational.com/visa' },
+    document,
+    location: { href: 'https://morocco.blsinternational.com/visa', origin: 'https://morocco.blsinternational.com' },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    Event: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
     Proxy,
     Promise,
     Set,
@@ -63,14 +106,20 @@ function page({ binding = true } = {}) {
     clearTimeout
   };
   vm.createContext(sandbox);
-  return { sandbox, window, calls };
+  /** Delivers one worker message into the page (what the relay does). */
+  const deliver = (message) => {
+    for (const listener of listeners) listener({ source: window, data: { __ifyWorker: true, ...message } });
+  };
+  return { sandbox, window, document, elements, posted, deliver, bridge };
 }
 
 const config = {
   executionId: 'EXEC-AAAA-BBBB-CCCC',
+  runId: 'EXEC-AAAA-BBBB-CCCC',
+  token: 'RUN-INTERNAL-1',
   sessionId: 'SESSION-1',
   pageId: 'BLS-MAR',
-  binding: '__ifyCall',
+  bridge: true,
   resolve: '__ifyResolve',
   deliver: '__ifyDeliver',
   events: [{ type: 'health' }, { type: 'booking', name: 'EVNT(-[0-9A-Z]{4}){2}' }],
@@ -87,109 +136,124 @@ check(typeof first.window.__ifyResolve === 'function', 'the resolve hook exists'
 check(typeof first.window.__ifyDeliver === 'function', 'the deliver hook exists');
 check(first.window.__ifyFacadeInstalled === true, 'and the install marker is set');
 
-section(2, 'a request goes through the CDP binding');
+section(2, 'a request travels over the page bridge, not over a CDP binding');
 const promise = first.window.IFY.variables.get('schema.variables.account.email');
-check(first.calls.length === 1, 'one binding call was made');
-const request = first.calls[0];
+check(first.posted.length === 1, 'one message was posted to the relay');
+const request = first.posted[0];
+check(request.__ifyPage === true, 'carrying the page marker');
+check(request.kind === 'request', 'as a request');
 check(request.use === 'variables.get', 'with the variables use');
 check(request.payload.path === 'schema.variables.account.email', 'and the declared path');
 check(request.executionId === 'EXEC-AAAA-BBBB-CCCC', 'carrying the run id');
+check(request.token === 'RUN-INTERNAL-1', 'and this script’s own token');
 check(request.sessionId === 'SESSION-1', 'and the session id');
 check(typeof request.id === 'string' && request.id.startsWith('REQ-'), 'with a correlation id');
+first.deliver({ kind: 'answer', id: request.id, result: { ok: true, data: 'user@example.com' } });
+check((await promise) === 'user@example.com', 'the answer settles the promise that asked');
 
-section(3, 'the answer settles the promise that asked');
-const settled = first.window.__ifyResolve(request.id, { ok: true, data: 'user@example.com' });
-check(settled === true, 'the resolve hook accepted the answer');
-check((await promise) === 'user@example.com', 'and the promise received the VALUE itself');
-check(first.window.__ifyResolve('REQ-NOT-PENDING', { ok: true, data: 1 }) === false, 'an unknown id is not resolved');
-
-section(4, 'a refusal becomes a rejection with the server code');
+section(3, 'a short variable name is normalized to its declaration');
 const second = page();
 vm.runInContext(Facade.source(config), second.sandbox);
-const failing = second.window.IFY.variables.get('account.email');
-const refusalId = second.calls[0].id;
-second.window.__ifyResolve(refusalId, { ok: false, code: 'data_missing', message: 'not initialized' });
-let failure = null;
-try {
-  await failing;
-} catch (error) {
-  failure = error;
-}
-check(failure?.code === 'data_missing', 'the code travels to the page');
-check(failure?.message === 'not initialized', 'and the message');
+const short = second.window.IFY.variables.get('email');
+check(second.posted[0].payload.path === 'schema.variables.account.email', 'email → schema.variables.account.email');
+check(second.window.IFY.variables.has('email') === true, 'has() answers for a short name');
+check(second.window.IFY.variables.list().length === 2, 'list() lists the declarations');
+second.deliver({ kind: 'answer', id: second.posted[0].id, result: { ok: true, data: null } });
+await short;
 
-section(5, 'a short path is normalized to its declaration');
+section(4, 'the event and mailbox interfaces');
 const third = page();
 vm.runInContext(Facade.source(config), third.sandbox);
-ignore(third.window.IFY.account.email.get());
-check(third.calls[0].payload.path === 'schema.variables.account.email', 'account.email became the declared path');
-check(third.window.IFY.variables.has('email') === true, 'variables.has() answers for a short name');
-check(third.window.IFY.variables.list().length === 2, 'variables.list() lists the declarations');
-
-section(6, 'the event and mailbox interfaces');
-const fourth = page();
-vm.runInContext(Facade.source(config), fourth.sandbox);
-const name = fourth.window.IFY.event.name('health');
+const name = third.window.IFY.event.name('health');
 check(/^EVNT(-[0-9A-Z]{2,8}){2,6}$/.test(name), 'an event name satisfies the generic declaration');
-ignore(fourth.window.IFY.event.send('health', { ok: true }));
-check(fourth.calls[0].use === 'event.send', 'send() travels as an event request');
+third.window.IFY.event.send('health', { ok: true }).catch(() => {});
+check(third.posted[0].use === 'event.send', 'send() travels as an event request');
 check(
-  fourth.calls[0].payload.type === 'health' && fourth.calls[0].payload.name?.startsWith('EVNT-'),
+  third.posted[0].payload.type === 'health' && third.posted[0].payload.name?.startsWith('EVNT-'),
   'with a type and a name'
 );
-const mailbox = fourth.window.IFY.mailbox.get({ folder: 'inbox' });
-check(fourth.calls[1].use === 'mailbox.get', 'mailbox.get() travels as a mailbox request');
-check(fourth.calls[1].payload.filter === 'in:inbox', 'and the folder became a Gmail scope');
-fourth.window.__ifyResolve(fourth.calls[1].id, { ok: true, data: { emails: [{ id: 'm1' }] } });
+const mailbox = third.window.IFY.mailbox.get({ folder: 'inbox' });
+check(third.posted[1].use === 'mailbox.get', 'mailbox.get() travels as a mailbox request');
+check(third.posted[1].payload.filter === 'in:inbox', 'and the folder became a Gmail scope');
+third.deliver({ kind: 'answer', id: third.posted[1].id, result: { ok: true, data: { emails: [{ id: 'm1' }] } } });
 check((await mailbox)[0].id === 'm1', 'the messages resolve from the answer');
 
-section(7, 'CDP and DOM calls are requests, not privileges');
+section(5, 'CDP calls are requests, and an event is delivered back');
+const fourth = page();
+vm.runInContext(Facade.source(config), fourth.sandbox);
+let seen = null;
+const subscribing = fourth.window.IFY.cdp.on('Network.requestWillBeSent', (params) => {
+  seen = params;
+});
+check(fourth.posted[0].use === 'cdp.subscribe', 'cdp.on() is a subscribe request');
+fourth.deliver({ kind: 'answer', id: fourth.posted[0].id, result: { ok: true, data: { ok: true } } });
+const subscription = await subscribing;
+check(
+  fourth.window.__ifyDeliver(subscription.id, 'Network.requestWillBeSent', { requestId: 'r1' }) === true,
+  'a delivered event reaches the page handler'
+);
+check(seen?.requestId === 'r1', 'with its parameters');
+check(fourth.window.__ifyDeliver('SUB-UNKNOWN', 'X.y', {}) === false, 'an unknown tag is refused');
+fourth.window.IFY.cdp.command('Network.getAllCookies').catch(() => {});
+check(
+  fourth.posted.some((message) => message.use === 'cdp.command'),
+  'cdp.command() is a request, never a direct call'
+);
+const unsubscribing = subscription.off();
+check(
+  fourth.posted.some((message) => message.use === 'cdp.unsubscribe'),
+  'off() is an unsubscribe request'
+);
+// Everything this section left pending is answered NOW, so no timer survives the section.
+for (const message of fourth.posted) {
+  fourth.deliver({ kind: 'answer', id: message.id, result: { ok: true, data: { ok: true } } });
+}
+await unsubscribing.catch(() => null);
+await new Promise((resolve) => setTimeout(resolve, 10));
+
+section(6, 'DOM and the document url are served IN THE PAGE, with no message at all');
 const fifth = page();
 vm.runInContext(Facade.source(config), fifth.sandbox);
-ignore(fifth.window.IFY.cdp.on('Network.requestWillBeSent', () => {}));
-check(fifth.calls[0].use === 'cdp.subscribe', 'cdp.on() is a subscribe request');
-const subscriptionId = fifth.calls[0].payload.id;
-fifth.window.__ifyResolve(fifth.calls[0].id, { ok: true, data: { ok: true } });
-await Promise.resolve();
-const delivered = fifth.window.__ifyDeliver(subscriptionId, 'Network.requestWillBeSent', { requestId: 'r1' });
-check(delivered === true, 'a delivered CDP event reaches the page handler');
-ignore(fifth.window.IFY.dom.click('#submit'));
-check(
-  fifth.calls.some((call) => call.use === 'dom.click' && call.payload.selector === '#submit'),
-  'dom.click() is a request to the worker'
-);
-ignore(fifth.window.IFY.cdp.command('Network.getAllCookies'));
-check(fifth.calls.some((call) => call.use === 'cdp.command'), 'cdp.command() is a request, never a direct call');
+check((await fifth.window.IFY.dom.text('#title')) === 'live', 'dom.text() read the real heading');
+check((await fifth.window.IFY.dom.query('#email')).length === 1, 'dom.query() found the real input');
+await fifth.window.IFY.dom.fill('#email', 'filled@example.com');
+check(fifth.elements['#email'].value === 'filled@example.com', 'dom.fill() changed the real value');
+check(fifth.elements['#email'].events.includes('input') === true, 'and announced the change');
+await fifth.window.IFY.dom.click('#go');
+check(fifth.elements['#go'].clicked === 1, 'dom.click() clicked the real element');
+check((await fifth.window.IFY.dom.wait('#title', 2000)).appeared === true, 'dom.wait() saw an element that is there');
+check((await fifth.window.IFY.browser.url()).includes('/visa'), 'browser.url() read the document url');
+check(fifth.posted.length === 0, 'NOT ONE message was posted: the DOM is not routed through the runtime');
 
-section(8, 'without a binding the facade refuses instead of pretending');
-const sixth = page({ binding: false });
-vm.runInContext(Facade.source(config), sixth.sandbox);
+section(7, 'without a bridge the facade refuses instead of pretending');
+const sixth = page({ bridge: false });
+vm.runInContext(Facade.source({ ...config, bridge: false }), sixth.sandbox);
 let unavailable = null;
 try {
   await sixth.window.IFY.variables.get('schema.variables.account.email');
 } catch (error) {
   unavailable = error;
 }
-check(unavailable?.code === 'bridge_unavailable', 'a missing CDP binding is bridge_unavailable');
+check(unavailable?.code === 'bridge_unavailable', 'a page with no bridge is bridge_unavailable');
+check(sixth.posted.length === 0, 'and nothing was posted');
 
-section(9, 'a second install re-binds instead of replacing');
+section(8, 'a second install re-binds the token instead of replacing the facade');
 const seventh = page();
 vm.runInContext(Facade.source(config), seventh.sandbox);
-const again = vm.runInContext(Facade.source({ ...config, executionId: 'EXEC-DDDD-EEEE-FFFF' }), seventh.sandbox);
+const again = vm.runInContext(Facade.source({ ...config, token: 'RUN-INTERNAL-2' }), seventh.sandbox);
 check(again.installed === 'existing', 'the second bootstrap reuses the facade');
-ignore(seventh.window.IFY.variables.get('email'));
-check(seventh.calls[0].executionId === 'EXEC-DDDD-EEEE-FFFF', 'and the new run id is bound');
+const rebound = seventh.window.IFY.variables.get('email');
+check(seventh.posted[0].token === 'RUN-INTERNAL-2', 'and the new token is bound');
+seventh.deliver({ kind: 'answer', id: seventh.posted[0].id, result: { ok: true, data: null } });
+await rebound;
 
-// Every request this test deliberately left unanswered is settled here, so no timeout timer keeps the
-// process alive: the checks are done, and nothing is left pending behind them.
-for (const pageRef of [third, fourth, fifth, seventh]) {
-  for (const call of pageRef.calls) {
-    pageRef.window.__ifyResolve(call.id, { ok: false, code: 'test_ended', message: 'the test ended' });
+// Every request this test left unanswered is settled here, so no timeout timer keeps the process alive.
+for (const pageRef of [second, third, fourth, seventh]) {
+  for (const message of pageRef.posted) {
+    pageRef.deliver({ kind: 'answer', id: message.id, result: { ok: false, code: 'test_ended', message: 'the test ended' } });
   }
 }
 await new Promise((resolve) => setTimeout(resolve, 20));
 
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exitCode = fail === 0 ? 0 : 1;
-
-

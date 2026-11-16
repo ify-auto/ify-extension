@@ -22,6 +22,7 @@ export const SUITES = Object.freeze([
   { name: 'unit/payload', file: 'unit/payload.test.js', group: 'unit' },
   { name: 'unit/router', file: 'unit/router.test.js', group: 'unit' },
   { name: 'unit/engine', file: 'unit/engine.test.js', group: 'unit' },
+  { name: 'unit/bridge', file: 'unit/bridge.test.js', group: 'unit' },
   { name: 'unit/ify', file: 'unit/ify.test.js', group: 'unit' },
   { name: 'unit/facade', file: 'unit/facade.test.js', group: 'unit' },
   { name: 'unit/injector', file: 'unit/injector.test.js', group: 'unit' },

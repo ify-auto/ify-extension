@@ -12,8 +12,9 @@
  *   - lifecycle: `dispose()` releases subscriptions, domains and pending requests.
  *
  * THE PAGE FACADE IS NOT THIS CLASS. The page only gets a forwarding shell (runtime/Facade.js) that sends
- * `{ use, payload }` over a CDP binding; every decision below happens in the worker, where the debugger
- * lives. That boundary is what keeps debugger privilege out of the page.
+ * `{ use, payload }` over the page bridge (bridge/Relay.js → a `chrome.runtime` Port); every decision below
+ * happens in the worker. That boundary is what keeps debugger privilege out of the page — and it is also
+ * why a payload runs and talks to the runtime with the debugger detached.
  */
 
 import { IFYError } from '../core/Errors.js';
@@ -98,6 +99,10 @@ export class IFY {
     this.log = log;
     /** subscription id -> { method, domain } */
     this.subscriptions = new Map();
+    /** The CDP consumer of this execution (its debugger session), or null when it never used CDP. */
+    this.cdpConsumer = null;
+    /** Every CDP consumer token this runtime holds, for dispose. */
+    this.consumers = new Set();
     this.disposed = false;
   }
 
@@ -290,8 +295,12 @@ export class IFY {
   }
 
   /**
-   * Optional CDP access. Both commands and events require the manifest to declare the capability, and a
-   * domain is enabled on FIRST USE only — never at startup.
+   * Optional CDP access — the ONLY capability in IFY that acquires the debugger.
+   *
+   * A `command` acquires ONE consumer for the duration of that command, so concurrent commands share the
+   * attachment and the last one releases it. A `subscribe` acquires ONE consumer that lives until the
+   * subscription ends (or the execution does), because the events only exist while the target is attached.
+   * Both require the manifest to declare the capability, and a domain is enabled on FIRST USE only.
    */
   get cdp() {
     const runtime = this;
@@ -312,16 +321,40 @@ export class IFY {
           throw new IFYError(ERRORS.unsupported_command, `the ${domain} domain is not available to a payload`);
         }
         const command = method.slice(method.indexOf('.') + 1);
-        // ONLY an ENABLEABLE domain is acquired. `Input` and `Emulation` publish no enable/disable and need no
-        // ownership: acquiring them made every input command fail as `unsupported_command`.
-        if (command !== 'enable' && command !== 'disable' && ENABLEABLE.has(domain)) {
-          const acquired = await runtime.domains.acquire(runtime.owner(), runtime.execution.tabId, domain, {
-            sessionId: runtime.attach()
-          });
-          if (acquired.ok !== true) throw new IFYError(acquired.error, acquired.message);
-          runtime.execution.domains.set(domain, true);
+
+        /**
+         * THE DEBUGGER IS ACQUIRED HERE, on the payload's FIRST CDP operation, and kept for the execution so
+         * the session stays stateful (node ids, object ids, contexts). A DOM read, a variable, an event and a
+         * mailbox never reach this line, which is why they work with no debugger at all.
+         */
+        const run = async () => {
+          await runtime.holdCdP('cdp.command');
+          // ONLY an ENABLEABLE domain is acquired. `Input` and `Emulation` publish no enable/disable and need
+          // no ownership: acquiring them made every input command fail as `unsupported_command`.
+          if (command !== 'enable' && command !== 'disable' && ENABLEABLE.has(domain)) {
+            const acquired = await runtime.domains.acquire(runtime.owner(), runtime.execution.tabId, domain, {
+              sessionId: runtime.attach()
+            });
+            if (acquired.ok !== true) throw new IFYError(acquired.error, acquired.message);
+            runtime.execution.domains.set(domain, true);
+          }
+          return runtime.engine.send(runtime.execution.tabId, method, params ?? {}, runtime.attach());
+        };
+
+        try {
+          return await run();
+        } catch (error) {
+          /**
+           * AN UNEXPECTED DETACH IS NOT A DEAD END. Chrome dropped the session (DevTools opened, the tab
+           * reloaded); this execution's consumer is stale, so it is replaced and the command is retried ONCE.
+           * A second failure is reported as it is.
+           */
+          if (error?.code === ERRORS.cdp_detached) {
+            await runtime.refreshCdP('cdp.command');
+            return run();
+          }
+          throw error;
         }
-        return runtime.engine.send(runtime.execution.tabId, method, params ?? {}, runtime.attach());
       },
 
       /** One event subscription, owned by this execution. A duplicate method replaces the previous one. */
@@ -344,6 +377,10 @@ export class IFY {
         const tag = isText(id) ? id.trim() : null;
         if (!tag) throw new IFYError(ERRORS.invalid_request, 'a subscription needs an id');
 
+        // A SUBSCRIPTION USES THE EXECUTION'S CDP SESSION (attaching it on first CDP use). The events only
+        // exist while the target is attached, and the target stays attached while this execution lives — the
+        // subscription ending does not detach a session a later command of the same payload may still need.
+        await runtime.holdCdP('cdp.subscribe');
         const acquired = await runtime.domains.acquire(runtime.owner(), runtime.execution.tabId, domain, {
           sessionId: runtime.attach()
         });
@@ -380,15 +417,19 @@ export class IFY {
         return { ok: true, id: tag, method: wanted, domain };
       },
 
-      /** Ends ONE subscription. A domain still used by another execution stays enabled. */
+      /**
+       * Ends ONE subscription. A domain still used by another execution stays enabled, and the execution's
+       * CDP session is released separately (when nothing else needs it).
+       */
       unsubscribe: async (id) => {
         runtime.assert();
         const tag = isText(id) ? id.trim() : null;
         const entry = tag ? runtime.subscriptions.get(tag) : null;
         if (!entry) return { ok: true, removed: false };
-        const dispose = runtime.execution.subscriptions.get(entry.method);
-        if (typeof dispose === 'function') dispose();
-        else {
+        // `Execution.unsubscribe` REMOVES the disposer and runs it, so the ownership map does not keep a
+        // subscription that no longer exists (which would keep the debugger attached for ever).
+        const removed = runtime.execution.unsubscribe(entry.method);
+        if (removed !== true) {
           runtime.subscriptions.delete(tag);
           runtime.engine.unlisten({
             tabId: runtime.execution.tabId,
@@ -494,6 +535,69 @@ export class IFY {
     });
   }
 
+  // ---- CDP consumers -----------------------------------------------------------
+
+  /**
+   * Takes the CDP consumer of this execution, attaching the debugger on FIRST use only.
+   *
+   * ONE CONSUMER PER EXECUTION, ON PURPOSE. A CDP session is stateful: `DOM.getDocument` returns a node id
+   * that only means something inside the session that produced it, and `Runtime.enable` reports the contexts
+   * that session can evaluate in. Detaching between two commands of the same payload (measured in Chrome)
+   * makes the second command fail on a node id the new session has never seen. So the consumer is the
+   * EXECUTION'S CDP session: it starts with the payload's first CDP operation and ends when the execution
+   * ends — no earlier, and never for a payload that does not use CDP at all.
+   *
+   * The engine still counts consumers per target, so two executions (two documents, two tabs) attach once,
+   * share the session, and detach only when the LAST of them is gone.
+   */
+  async holdCdP(reason = 'cdp') {
+    if (this.cdpConsumer && this.cdpConsumer.held === true) {
+      this.cdpConsumer.reasons.add(String(reason));
+      return this.cdpConsumer;
+    }
+    const tabId = Number(this.execution.tabId);
+    const acquired = await this.engine.acquire(tabId, { owner: this.execution.id, reason });
+    if (acquired.ok !== true) {
+      throw new IFYError(
+        acquired.error ?? ERRORS.cdp_attach_failed,
+        acquired.message ?? 'the debugger could not be attached to this tab'
+      );
+    }
+    const token = { tabId, reason, reasons: new Set([String(reason)]), held: true };
+    this.cdpConsumer = token;
+    this.consumers.add(token);
+    return token;
+  }
+
+  /** Gives one consumer back. The target detaches only when no consumer is left. */
+  async releaseCdP(token) {
+    if (!token || token.held !== true) return { ok: true, detached: false };
+    token.held = false;
+    this.consumers.delete(token);
+    if (this.cdpConsumer === token) this.cdpConsumer = null;
+    return this.engine.release(token.tabId, { owner: this.execution.id, reason: token.reason });
+  }
+
+  /**
+   * Gives the CDP session back when this execution is not using it any more.
+   *
+   * Called when a payload script's run completes. A script that ran CDP commands and asked for nothing else
+   * is DONE with the debugger, so the target detaches instead of following the document around. A script that
+   * holds a CDP event subscription keeps its session — the events only exist while attached — and the last
+   * `off()` (or the execution ending) releases it.
+   */
+  async releaseCdpIfIdle() {
+    if (!this.cdpConsumer) return { ok: true, detached: false, idle: true };
+    if (this.execution.subscriptions.size > 0) return { ok: true, detached: false, idle: false };
+    return this.releaseCdP(this.cdpConsumer);
+  }
+
+  /** Drops this execution's consumer and takes a fresh one — used after an UNEXPECTED detach. */
+  async refreshCdP(reason = 'cdp') {
+    if (this.cdpConsumer) await this.releaseCdP(this.cdpConsumer);
+    return this.holdCdP(reason);
+  }
+
   // ---- lifecycle ---------------------------------------------------------------
 
   /** The owner tag every domain acquisition and CDP listener carries. */
@@ -554,10 +658,21 @@ export class IFY {
     this.disposed = true;
     const released = this.execution.release();
     this.subscriptions.clear();
+
+    /**
+     * CDP IS RELEASED HERE, AND ONLY CDP. Every consumer this runtime took (one per command, one per live
+     * subscription) is given back, so a target left attached by this execution detaches now. The execution
+     * record itself is ended by the INJECTOR, which owns the document lifetime — a debugger detach never
+     * ends an execution, and an execution ending never ends another one.
+     */
+    const consumers = [...this.consumers];
+    this.consumers.clear();
+    for (const token of consumers) await this.releaseCdP(token);
+
     this.engine.releaseOwner(this.execution.id);
     const domains = await this.domains.releaseOwner(this.execution.id);
     this.dispatcher.reject?.(this.execution.id, reason);
-    this.log('ify-disposed', `${this.execution.id} subscriptions=${released}`);
+    this.log('ify-disposed', `${this.execution.id} subscriptions=${released} consumers=${consumers.length}`);
     return { ok: true, released, domains: domains.released?.length ?? 0 };
   }
 
@@ -566,6 +681,7 @@ export class IFY {
     return {
       context: this.context(),
       subscriptions: [...this.subscriptions.entries()].map(([id, entry]) => ({ id, ...entry })),
+      consumers: this.consumers.size,
       disposed: this.disposed === true
     };
   }

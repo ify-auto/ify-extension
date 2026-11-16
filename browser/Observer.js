@@ -196,7 +196,7 @@ export class Observer {
     }
 
     try {
-      await this.onNavigate({ tabId, frameId, url, transition });
+      await this.onNavigate({ tabId, frameId, url, transition, documentId });
       return { ok: true, reported: true };
     } catch (error) {
       this.log('navigate-failed', error?.message ?? String(error));

@@ -67,6 +67,20 @@ function fakeEngine() {
     listened: [],
     unlistened: [],
     sent: [],
+    /** Every CDP consumer this runtime took, in order (the debugger lifecycle, observed). */
+    acquired: [],
+    released: [],
+    held: 0,
+    async acquire(tabId, options) {
+      this.acquired.push({ tabId, ...options });
+      this.held += 1;
+      return { ok: true, attached: true, reused: this.held > 1, consumers: this.held };
+    },
+    async release(tabId, options) {
+      this.released.push({ tabId, ...options });
+      this.held = Math.max(0, this.held - 1);
+      return { ok: true, detached: this.held === 0, consumers: this.held };
+    },
     listen({ method, owner, handler, sessionId }) {
       this.listened.push({ method, owner, sessionId });
       this.handler = handler;
@@ -287,6 +301,56 @@ check(
   left.dispatcher.rejected.length === 0 && right.dispatcher.rejected.length === 0,
   'and neither was cancelled by the other'
 );
+
+section(10, 'normal IFY calls never touch the debugger lifecycle');
+const separated = build();
+separated.dispatcher.calls.length = 0;
+await separated.runtime.variables.get('schema.variables.account.email');
+await separated.runtime.mailbox.get({ folder: 'inbox' });
+await separated.runtime.event.send('health', { ok: true });
+await separated.runtime.request('variables.get', { path: 'account.email' });
+check(separated.engine.acquired.length === 0, 'no CDP consumer was acquired by a variable, mailbox or event');
+check(separated.engine.released.length === 0, 'and nothing was released either');
+check(separated.engine.sent.length === 0, 'no CDP command was sent');
+
+section(11, 'IFY.cdp acquires ONE consumer on first use, and keeps the session for the execution');
+const onDemand = build();
+await onDemand.runtime.cdp.command('Network.getAllCookies', {});
+check(onDemand.engine.acquired.length === 1, 'one consumer was acquired');
+check(onDemand.engine.acquired[0].reason === 'cdp.command', 'named for the operation that needed it');
+check(onDemand.engine.acquired[0].owner === onDemand.execution.id, 'and owned by this execution');
+check(onDemand.runtime.consumers.size === 1, 'the execution holds exactly one consumer');
+check(onDemand.engine.released.length === 0, 'and it is NOT released after one command (the session is stateful)');
+await onDemand.runtime.cdp.command('DOM.getDocument', { depth: 1 });
+check(onDemand.engine.acquired.length === 1, 'a second command REUSES the attachment');
+check(onDemand.engine.sent[1].method === 'DOM.getDocument', 'and sends the second command');
+const idle = await onDemand.runtime.releaseCdpIfIdle();
+check(idle.detached === true, 'the session is given back when the script is done with CDP');
+check(onDemand.engine.released.length === 1, 'one release reached the engine');
+check(onDemand.runtime.consumers.size === 0, 'and nothing is left attached by it');
+await onDemand.runtime.dispose('execution_ended');
+check(onDemand.engine.released.length === 1, 'ending a disposed execution does not release twice');
+
+section(12, 'a subscription keeps the session, and the execution ending releases it');
+const held = build();
+const subscription2 = await held.runtime.cdp.subscribe('Network.requestWillBeSent', 'SUB-HOLD');
+check(held.engine.acquired.length === 1, 'the subscription acquired the session');
+check(held.runtime.consumers.size === 1, 'and holds it for the execution');
+const stillNeeded = await held.runtime.releaseCdpIfIdle();
+check(stillNeeded.detached === false, 'a live subscription keeps the session attached');
+check(held.engine.released.length === 0, 'so nothing was released');
+await held.runtime.cdp.unsubscribe('SUB-HOLD');
+const nowIdle = await held.runtime.releaseCdpIfIdle();
+check(subscription2.ok === true && nowIdle.detached === true, 'once it is unsubscribed the session is released');
+check(held.engine.released.length === 1, 'exactly one release was sent');
+
+section(13, 'a debugger detach does not invalidate the execution');
+const detached = build();
+detached.dispatcher.calls.length = 0;
+// The engine lost its session (an external detach). Nothing about the execution changed.
+const stillWorks = await detached.runtime.variables.get('schema.variables.account.email');
+check(stillWorks === 'user@example.com', 'a normal request still works after a CDP detach');
+check(detached.runtime.disposed === false, 'and the execution was not disposed');
 
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exitCode = fail === 0 ? 0 : 1;

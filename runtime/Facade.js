@@ -1,41 +1,52 @@
 /**
- * THE PAGE-WORLD FACADE — a thin, execution-bound bootstrap that gives a payload its `IFY` global.
+ * THE PAGE-WORLD FACADE — the `IFY` global a payload script is written against.
  *
- * WHY IT IS A FUNCTION SOURCE: the page runs in Chrome's MAIN world; the runtime lives in the service
- * worker. The two are joined by a CDP binding (`Runtime.addBinding`) the ENGINE installs — not by a
- * content script and not by `chrome.runtime` from the page. The page can therefore only ever call the
- * one binding; every decision, capability check, correlation and cleanup happens in `runtime/IFY.js`.
+ * WHAT IT IS
+ *   A self-contained bootstrap the worker installs into the page's MAIN world with `chrome.scripting`. It
+ *   gives the payload `window.IFY`, keeps one promise per request id, and settles each promise when the
+ *   worker answers. It also implements DOM and BOM access ITSELF, in the page, because that is where the DOM
+ *   and the BOM live.
  *
- * WHAT THIS FILE IS NOT: it is not the IFY runtime. It holds no session, no variable, no mailbox, no CDP
- * permission. It forwards `{ use, payload }`, keeps one promise per request id, and resolves it when the
- * worker answers. A payload cannot reach `chrome.debugger` from here, because nothing here has it.
+ * HOW IT TALKS TO THE WORKER
+ *   `window.postMessage` to the ISOLATED-world relay (`bridge/Relay.js`), which forwards over a
+ *   `chrome.runtime` Port. NOT a CDP binding: `Runtime.addBinding` only exists while `chrome.debugger` is
+ *   attached, and a payload must run with the debugger detached.
+ *
+ * WHAT THIS FILE IS NOT
+ *   It is not the IFY runtime. It holds no session, no variable, no mailbox and no CDP permission. It
+ *   forwards `{ use, payload }`, answers with what the worker decided, and nothing here can reach the
+ *   debugger — only `IFY.cdp` asks the worker for it, one operation at a time.
  */
 
 /**
- * The bootstrap. Self-contained on purpose: its SOURCE is evaluated in the page, so it may reference
- * nothing outside itself. Everything it needs arrives in `config`.
+ * The bootstrap. Self-contained on purpose: its SOURCE is what runs in the page, so it may reference nothing
+ * outside itself. Everything it needs arrives in `config`.
  */
 function bootstrap(config) {
   const KEY = 'IFY';
   const INSTALLED = '__ifyFacadeInstalled';
   const RESOLVE = config.resolve;
   const DELIVER = config.deliver;
-  const BINDING = config.binding;
+  const PAGE_MARK = config.pageMark || '__ifyPage';
+  const WORKER_MARK = config.workerMark || '__ifyWorker';
   const declaredEvents = Array.isArray(config.events) ? config.events : [];
   const declaredVariables = Array.isArray(config.variables) ? config.variables : [];
   const timeoutMs = Number.isFinite(config.timeoutMs) ? config.timeoutMs : 60000;
 
   const state = {
     executionId: config.executionId,
+    runId: config.runId || config.executionId,
+    token: config.token || null,
     sessionId: config.sessionId,
     pageId: config.pageId,
+    bridge: config.bridge === true,
     context: config.context && typeof config.context === 'object' ? config.context : {}
   };
 
   if (window[INSTALLED] === true && window[KEY]) {
     // A second execution in the same document re-binds the facade; the worker still validates the context.
     if (typeof window.__ifyBind === 'function') window.__ifyBind(state);
-    return { ok: true, installed: 'existing', executionId: state.executionId };
+    return { ok: true, installed: 'existing', executionId: state.runId };
   }
 
   const pending = new Map();
@@ -56,12 +67,29 @@ function bootstrap(config) {
     return error;
   }
 
-  /** One round trip to the worker. The id is the correlation key; responses never cross executions. */
+  /** The origin this document may safely be addressed at (an opaque origin cannot be named). */
+  function origin() {
+    try {
+      return location.origin && location.origin !== 'null' ? location.origin : '*';
+    } catch (error) {
+      return '*';
+    }
+  }
+
+  function post(message) {
+    try {
+      window.postMessage(Object.assign({ [PAGE_MARK]: true }, message), origin());
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  /** One round trip to the worker. The id is the correlation key; answers never cross executions. */
   function call(use, payload, limit) {
-    const binding = window[BINDING];
-    if (typeof binding !== 'function') {
+    if (state.bridge !== true) {
       return Promise.reject(
-        failure('bridge_unavailable', 'the IFY runtime is not attached to this page (no CDP binding)')
+        failure('bridge_unavailable', 'the IFY runtime is not attached to this document (no page bridge)')
       );
     }
     const wait = Number.isFinite(limit) ? limit : timeoutMs;
@@ -73,26 +101,26 @@ function bootstrap(config) {
         reject(failure('request_timeout', 'the IFY runtime did not answer within ' + wait + ' ms'));
       }, wait);
       pending.set(id, { resolve: resolve, reject: reject, timer: timer });
-      try {
-        binding(
-          JSON.stringify({
-            id: id,
-            use: use,
-            payload: payload || {},
-            executionId: state.executionId,
-            sessionId: state.sessionId,
-            pageId: state.pageId
-          })
-        );
-      } catch (error) {
+      const sent = post({
+        kind: 'request',
+        id: id,
+        use: use,
+        payload: payload || {},
+        executionId: state.runId,
+        token: state.token,
+        sessionId: state.sessionId,
+        pageId: state.pageId
+      });
+      if (sent !== true) {
         clearTimeout(timer);
         pending.delete(id);
-        reject(failure('bridge_unavailable', String(error && error.message ? error.message : error)));
+        reject(failure('bridge_unavailable', 'this document could not reach the IFY runtime'));
       }
     });
   }
 
-  window[RESOLVE] = function (id, result) {
+  /** Settles one page-side promise with the worker's answer. */
+  function settle(id, result) {
     const entry = pending.get(id);
     if (!entry) return false;
     pending.delete(id);
@@ -107,7 +135,9 @@ function bootstrap(config) {
       );
     }
     return true;
-  };
+  }
+
+  window[RESOLVE] = settle;
 
   window[DELIVER] = function (id, method, params) {
     const entry = subscriptions.get(id);
@@ -121,11 +151,78 @@ function bootstrap(config) {
   };
 
   window.__ifyBind = function (next) {
+    if (!next || typeof next !== 'object') return false;
     state.executionId = next.executionId;
+    state.runId = next.runId || next.executionId;
+    state.token = next.token || null;
     state.sessionId = next.sessionId;
     state.pageId = next.pageId;
+    if (next.context && typeof next.context === 'object') state.context = next.context;
+    if (next.bridge === true) state.bridge = true;
     return true;
   };
+
+  /**
+   * THE WORKER'S MESSAGES.
+   *
+   *   answer    the result of one request (`settle`)
+   *   event     one CDP event the payload subscribed to (`__ifyDeliver`)
+   *   dom       one DOM operation the worker was asked to perform (see `domRun`)
+   *
+   * `event.source === window` keeps this lane inside this document: a nested frame's message carries a
+   * different source and is ignored here.
+   */
+  window.addEventListener('message', function (event) {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object' || data[WORKER_MARK] !== true) return;
+    if (data.kind === 'answer') {
+      settle(data.id, data.result);
+      return;
+    }
+    if (data.kind === 'event') {
+      if (typeof window[DELIVER] === 'function') window[DELIVER](data.tag, data.method, data.params);
+      return;
+    }
+    if (data.kind === 'dom') {
+      Promise.resolve()
+        .then(function () {
+          return domRun(data.op, data.args || {});
+        })
+        .then(
+          function (result) {
+            post({ kind: 'domResult', id: data.id, result: { ok: true, data: result } });
+          },
+          function (error) {
+            post({
+              kind: 'domResult',
+              id: data.id,
+              result: {
+                ok: false,
+                code: (error && error.code) || 'request_failed',
+                message: String((error && error.message) || error)
+              }
+            });
+          }
+        );
+      return;
+    }
+    if (data.kind === 'bind' && data.state) {
+      window.__ifyBind(data.state);
+    }
+    if (data.kind === 'close') {
+      /**
+       * THE WORKER IS DONE WITH THIS DOCUMENT. The facade stays on `window` (a payload may hold it) but it
+       * stops pretending to be connected: every later request fails fast with `bridge_unavailable` instead
+       * of waiting out its own timeout.
+       */
+      state.bridge = false;
+      return;
+    }
+    if (data.kind === 'error') {
+      settle(data.id, { ok: false, code: data.error || 'request_failed', message: data.message || null });
+    }
+  });
 
   /** The declared path for a short name (`email` → `schema.variables.account.email` when unique). */
   function normalizePath(path) {
@@ -168,6 +265,114 @@ function bootstrap(config) {
     throw failure('undeclared_event_type', 'no usable event name could be generated');
   }
 
+  // ---- DOM and BOM, IN THE PAGE --------------------------------------------------
+  //
+  // These are not requests. A payload already runs in the document, so reading a heading, filling an input
+  // or clicking a button is ordinary page work: it is done here, with `document`, and it costs no debugger.
+  // The shapes are the ones the runtime has always returned, so a payload that reads `index`/`tag`/`text`/
+  // `visible` keeps working.
+
+  function describe(element, index) {
+    const text = String((element.innerText || element.textContent || '')).trim().replace(/\s+/g, ' ');
+    const rect = typeof element.getBoundingClientRect === 'function' ? element.getBoundingClientRect() : { width: 0, height: 0 };
+    return {
+      index: index,
+      tag: element.tagName ? String(element.tagName).toLowerCase() : null,
+      id: element.id || null,
+      class: element.className && typeof element.className === 'string' ? element.className : null,
+      name: typeof element.getAttribute === 'function' ? element.getAttribute('name') : null,
+      type: typeof element.getAttribute === 'function' ? element.getAttribute('type') : null,
+      text: text.slice(0, 200),
+      visible: rect.width > 0 && rect.height > 0
+    };
+  }
+
+  function selectorOf(args) {
+    const wanted = args && typeof args.selector === 'string' ? args.selector.trim() : '';
+    if (!wanted) throw failure('invalid_request', 'a DOM operation needs a selector');
+    return wanted;
+  }
+
+  function waitFor(selector, timeoutMs) {
+    const limit = Number.isFinite(timeoutMs) ? Math.max(1000, timeoutMs) : 15000;
+    return new Promise(function (resolve) {
+      const immediate = document.querySelector(selector);
+      if (immediate) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const done = function (found) {
+        if (settled) return;
+        settled = true;
+        try {
+          if (typeof observer.disconnect === 'function') observer.disconnect();
+        } catch (error) {
+          /* an observer that cannot be disconnected is already gone */
+        }
+        clearTimeout(timer);
+        resolve(found);
+      };
+      const observer = new MutationObserver(function () {
+        if (document.querySelector(selector)) done(true);
+      });
+      try {
+        observer.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true });
+      } catch (error) {
+        /* a document that cannot be observed falls back to the deadline below */
+      }
+      const timer = setTimeout(function () {
+        done(document.querySelector(selector) !== null);
+      }, limit);
+    });
+  }
+
+  /** ONE DOM operation, executed here. Used by `IFY.dom` and by the worker when it is asked for one. */
+  function domRun(op, args) {
+    const selector = selectorOf(args);
+    if (op === 'query') {
+      const found = document.querySelectorAll(selector);
+      return Promise.resolve(Array.prototype.slice.call(found, 0, 50).map(describe));
+    }
+    if (op === 'text') {
+      const element = document.querySelector(selector);
+      if (!element) return Promise.reject(failure('invalid_request', 'no element matches "' + selector + '"'));
+      return Promise.resolve(String((element.innerText || element.textContent || '')).trim());
+    }
+    if (op === 'click') {
+      const element = document.querySelector(selector);
+      if (!element) return Promise.reject(failure('invalid_request', 'no element matches "' + selector + '"'));
+      if (typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'center' });
+      element.click();
+      return Promise.resolve({ ok: true, selector: selector, clicked: true });
+    }
+    if (op === 'fill') {
+      const element = document.querySelector(selector);
+      if (!element) return Promise.reject(failure('invalid_request', 'no element matches "' + selector + '"'));
+      const next = args && args.value !== undefined && args.value !== null ? String(args.value) : '';
+      if ('value' in element) {
+        const prototype = Object.getPrototypeOf(element);
+        const descriptor = prototype ? Object.getOwnPropertyDescriptor(prototype, 'value') : null;
+        if (descriptor && typeof descriptor.set === 'function') descriptor.set.call(element, next);
+        else element.value = next;
+      } else {
+        element.textContent = next;
+      }
+      element.dispatchEvent(new Event('input', { bubbles: true }));
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+      return Promise.resolve({ ok: true, selector: selector, filled: true });
+    }
+    if (op === 'wait') {
+      return waitFor(selector, args && args.timeoutMs).then(function (found) {
+        if (found !== true) {
+          throw failure('request_timeout', '"' + selector + '" did not appear in time');
+        }
+        return { ok: true, selector: selector, appeared: true };
+      });
+    }
+    return Promise.reject(failure('unknown_action', 'domRun does not serve "' + op + '"'));
+  }
+
   // ---- the IFY interfaces ------------------------------------------------------
 
   const eventHandle = Object.freeze({
@@ -188,7 +393,8 @@ function bootstrap(config) {
         name: name,
         type: type,
         data: input.data === undefined ? {} : input.data,
-        pageId: state.pageId
+        pageId: state.pageId,
+        url: location.href
       }).then(function (answer) {
         return answer && answer.event !== undefined ? answer.event : answer;
       });
@@ -238,7 +444,7 @@ function bootstrap(config) {
   });
 
   const cdpHandle = Object.freeze({
-    /** One allowlisted CDP command, validated again in the worker and gated by the manifest capability. */
+    /** One allowlisted CDP command. The worker acquires the debugger for exactly this command. */
     command: function (method, params) {
       return call('cdp.command', { method: method, params: params || {} }, Math.max(timeoutMs, 90000));
     },
@@ -251,9 +457,9 @@ function bootstrap(config) {
         return Promise.reject(failure('invalid_request', 'cdp.on(method, handler) takes a handler'));
       }
       const id = 'SUB-' + segment() + '-' + segment();
-      // The handler is registered BEFORE the worker subscribes, so an event that arrives immediately is
-      // not dropped by a page that has not yet recorded its own handler.
-      subscriptions.set(id, { handler: function (params, method) { handler(params, method); }, method: method });
+      // The handler is recorded BEFORE the worker subscribes, so an event that arrives immediately is not
+      // dropped by a page that has not yet stored its own handler.
+      subscriptions.set(id, { handler: function (params, name) { handler(params, name); }, method: method });
       return call('cdp.subscribe', { method: method, id: id, pageId: state.pageId }).then(
         function () {
           return {
@@ -278,28 +484,29 @@ function bootstrap(config) {
     }
   });
 
+  /** DOM: performed in this document, never through the debugger. */
   const domHandle = Object.freeze({
     query: function (selector) {
-      return call('dom.query', { selector: selector });
+      return domRun('query', { selector: selector });
     },
     text: function (selector) {
-      return call('dom.text', { selector: selector });
+      return domRun('text', { selector: selector });
     },
     click: function (selector) {
-      return call('dom.click', { selector: selector });
+      return domRun('click', { selector: selector });
     },
     fill: function (selector, value) {
-      return call('dom.fill', { selector: selector, value: value === undefined ? '' : value });
+      return domRun('fill', { selector: selector, value: value === undefined ? '' : value });
     },
     wait: function (selector, timeoutMs) {
-      const limit = Number.isFinite(timeoutMs) ? Math.max(1000, timeoutMs) : 15000;
-      return call('dom.wait', { selector: selector, timeoutMs: limit }, limit + 5000);
+      return domRun('wait', { selector: selector, timeoutMs: timeoutMs });
     }
   });
 
   const browserHandle = Object.freeze({
+    /** The document's own url, read here. */
     url: function () {
-      return call('browser.url', {});
+      return Promise.resolve(location.href);
     },
     open: function (url) {
       return call('browser.open', { url: url }, Math.max(timeoutMs, 60000));
@@ -333,7 +540,7 @@ function bootstrap(config) {
     return Object.freeze({
       extensionId: fixed.extensionId ?? null,
       sessionId: state.sessionId,
-      executionId: state.executionId,
+      executionId: state.runId,
       payloadId: fixed.payloadId ?? null,
       payloadVersion: fixed.payloadVersion ?? null,
       pageId: state.pageId,
@@ -345,8 +552,8 @@ function bootstrap(config) {
   };
 
   /**
-   * The declared-variable path proxy: `IFY.account.email.get()` reads `schema.variables.account.email`,
-   * and `IFY['schema.variables.account.email'].get()` reads the same declaration. Both end at the worker.
+   * The declared-variable path proxy: `IFY.account.email.get()` reads `schema.variables.account.email`, and
+   * `IFY['schema.variables.account.email'].get()` reads the same declaration. Both end at the worker.
    */
   function nested(prefix) {
     return new Proxy(
@@ -360,6 +567,8 @@ function bootstrap(config) {
               return variablesHandle.get(prefix);
             };
           }
+          if (next === 'has') return function () { return variablesHandle.has(prefix); };
+          if (next === 'list') return function () { return variablesHandle.list(); };
           return nested(prefix + '.' + next);
         }
       }
@@ -429,10 +638,46 @@ function bootstrap(config) {
     };
   }
 
-  return { ok: true, installed: 'new', executionId: state.executionId, pageId: state.pageId };
+  return { ok: true, installed: 'new', executionId: state.runId, pageId: state.pageId };
 }
 
-/** The expression the engine evaluates to install (or re-bind) the facade in one document. */
+/**
+ * RUNS ONE PAYLOAD SCRIPT in the page it was installed into.
+ *
+ * This is the function `chrome.scripting.executeScript` is asked to call, and Chrome AWAITS the promise it
+ * returns (measured), so the verdict the Injector reads is the script's real outcome. A script that throws is
+ * reported as a verdict, not as a silent `null`.
+ */
+async function run(input) {
+  const job = input && typeof input === 'object' ? input : {};
+  try {
+    const IFY = window.IFY;
+    if (!IFY) {
+      return {
+        ok: false,
+        name: job.name ?? null,
+        code: 'bridge_unavailable',
+        message: 'the IFY runtime is not installed in this document'
+      };
+    }
+    if (job.state && typeof window.__ifyBind === 'function') window.__ifyBind(job.state);
+    window.__ifyScript = typeof job.name === 'string' ? job.name : null;
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    // eslint-disable-next-line no-new-func
+    const script = new AsyncFunction(String(job.source ?? ''));
+    const value = await script.call(window);
+    return { ok: true, name: job.name ?? null, value: value === undefined ? null : value };
+  } catch (error) {
+    return {
+      ok: false,
+      name: job.name ?? null,
+      code: typeof error?.code === 'string' ? error.code : 'script_failed',
+      message: String(error?.message ?? error).slice(0, 400)
+    };
+  }
+}
+
+/** The expression the worker evaluates to install (or re-bind) the facade in one document. */
 export function source(config) {
   return '(' + bootstrap.toString() + ')(' + JSON.stringify(config) + ')';
 }
@@ -441,36 +686,14 @@ export function source(config) {
  * The expression one payload script runs in.
  *
  * `IFY` is read from the page (never passed in), the script's own return value is kept, and every failure
- * becomes a serialisable verdict instead of a CDP exception — so the Injector can report the exact script
+ * becomes a serialisable verdict instead of a page exception — so the Injector can report the exact script
  * that failed without guessing.
  */
-export function wrap(source, { name = null, executionId = null } = {}) {
-  return (
-    '(async () => {\n' +
-    '  try {\n' +
-    '    const IFY = window.IFY;\n' +
-    '    window.__ifyScript = ' +
-    JSON.stringify(name) +
-    ';\n' +
-    '    if (!IFY) return { ok: false, code: "bridge_unavailable", message: "the IFY runtime is not installed in this document" };\n' +
-    '    const value = await (async function () {\n' +
-    String(source ?? '') +
-    '\n    }).call(window);\n' +
-    '    return { ok: true, name: ' +
-    JSON.stringify(name) +
-    ', executionId: ' +
-    JSON.stringify(executionId) +
-    ', value: value === undefined ? null : value };\n' +
-    '  } catch (error) {\n' +
-    '    return { ok: false, name: ' +
-    JSON.stringify(name) +
-    ', code: (error && error.code) || "script_failed", message: String((error && error.message) || error).slice(0, 400) };\n' +
-    '  }\n' +
-    '})()'
-  );
+export function wrap(text, { name = null, executionId = null } = {}) {
+  return '(' + run.toString() + ')(' + JSON.stringify({ source: String(text ?? ''), name, executionId }) + ')';
 }
 
 /** The page-world name a payload script sees. */
 export const KEY = 'IFY';
 
-export { bootstrap };
+export { bootstrap, run };
