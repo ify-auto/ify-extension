@@ -2,8 +2,9 @@
  * Unit test: PAYLOAD SYNCHRONIZATION — validate, verify, store, replace, revoke.
  *
  * The point of these checks is that the extension refuses what the server would have refused: a package
- * whose hash does not match is not stored, a stale version never rolls a newer one back, and a revocation
- * only withdraws the version it names. No network and no browser are involved.
+ * whose hash does not match is not stored, and a revocation only withdraws the version it names. The
+ * VERSION is never a refusal: whatever the local server delivers becomes the stored package, including an
+ * older version after a rollback. No network and no browser are involved.
  *
  * Run with: node test/unit/payload.test.js
  */
@@ -106,21 +107,30 @@ check((await sync.apply(wrongId)).error === 'payload_mismatch', 'a manifest for 
 const wrongVersion = await packageFor({ version: '1.5.2' });
 check((await sync.apply(wrongVersion)).error === 'payload_mismatch', 'a package whose version disagrees with its manifest is refused');
 
-section(4, 'versions only move forward');
-const older = await packageFor();
-older.version = '1.5.0';
-older.manifest = { ...manifest, version: '1.5.0' };
-check((await sync.apply(older)).error === 'payload_superseded', 'a stale delivery never rolls a newer package back');
-check(
-  compare('1.5.1', '1.5.0') === 1 && compare('1.5.0', '1.5.1') === -1 && compare('1.5.1', '1.5.1') === 0,
-  'the comparison is numeric, not lexical'
-);
-
+section(4, 'the version the local server delivers is the one this instance runs');
 const newer = await packageFor({ version: '1.6.0' });
 newer.manifest = { ...manifest, version: '1.6.0' };
 const updated = await sync.apply(newer);
 check(updated.ok === true && updated.data.version === '1.6.0', 'a newer version replaces the stored one');
+check(updated.data.previous === '1.5.1', 'and reports what it replaced');
 check((await payloadStore.read()).version === '1.6.0', 'and is what the store holds');
+
+const older = await packageFor({ version: '1.5.0' });
+older.manifest = { ...manifest, version: '1.5.0' };
+const reverted = await sync.apply(older);
+check(reverted.ok === true && reverted.data.version === '1.5.0', 'an OLDER version delivered by the server is accepted (a rollback)');
+check(reverted.data.previous === '1.6.0', 'and reports the version it replaced');
+check((await payloadStore.read()).version === '1.5.0', 'the store holds exactly what the local server delivered');
+
+const labelled = await packageFor({ version: 'v3-rc.1' });
+labelled.manifest = { ...manifest, version: 'v3-rc.1' };
+const anyLabel = await sync.apply(labelled);
+check(anyLabel.ok === true && anyLabel.data.version === 'v3-rc.1', 'a version label that is not x.y.z is accepted too');
+check((await payloadStore.read()).version === 'v3-rc.1', 'and becomes the stored package');
+check(
+  compare('1.5.1', '1.5.0') === 1 && compare('1.5.0', '1.5.1') === -1 && compare('1.5.1', '1.5.1') === 0,
+  'the version comparison stays numeric (reporting only, never a gate)'
+);
 
 section(5, 'routing is the manifest rule');
 const matched = await sync.match('https://morocco.blsinternational.com/visa');
@@ -134,7 +144,7 @@ check((await sync.interesting('https://example.com/x')) === false, 'and rejects 
 section(6, 'revocation is version-specific');
 const notStored = await sync.revoke({ payloadId: 'blsify', version: '1.0.0' });
 check(notStored.ok === true && notStored.data.revoked === false, 'another version is not withdrawn');
-const revoked = await sync.revoke({ payloadId: 'blsify', version: '1.6.0' });
+const revoked = await sync.revoke({ payloadId: 'blsify', version: 'v3-rc.1' });
 check(revoked.ok === true && revoked.data.revoked === true, 'the named version is withdrawn');
 check((await payloadStore.read()) === null, 'and nothing is stored afterwards');
 check(

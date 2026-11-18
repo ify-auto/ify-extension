@@ -56,7 +56,11 @@ const hashes = { diagnose: 'a'.repeat(64), submit: 'b'.repeat(64), account: 'c'.
 section(1, 'the top-level contract is the server contract');
 check(M.validate(manifest, { delivered: new Set(Object.keys(scripts)), hashes }).ok === true, 'a delivered manifest passes');
 check(M.validate({ ...manifest, extra: 1 }).error === 'payload_invalid', 'an unknown top-level key is refused');
-check(M.validate({ ...manifest, version: '1.5' }).error === 'payload_invalid', 'a version that is not x.y.z is refused');
+check(
+  ['1.5', 'v3', '1.0.0-rc.1', '2026.11.18'].every((version) => M.validate({ ...manifest, version }).ok === true),
+  'any version label the local server delivered is accepted (no format, no ordering)'
+);
+check(M.validate({ ...manifest, version: '' }).error === 'payload_invalid', 'an empty version is refused');
 check(M.validate({ ...manifest, pages: {} }).error === 'payload_invalid', 'pages must be an array');
 const { engine, ...withoutEngine } = manifest;
 check(M.validate(withoutEngine).error === 'payload_invalid', 'a missing required key is refused');

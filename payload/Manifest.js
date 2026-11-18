@@ -6,7 +6,9 @@
  * them WITHOUT adding a rule:
  *
  *   top-level keys  id, version, engine, schema, pages — nothing else, each with its declared type;
- *   version         major.minor.patch;
+ *   version         any non-empty label the LOCAL server delivered (3.0.0, 1.0.0-rc.1, …); it is never
+ *                   ordered or rejected for being older — the local server decides which version is
+ *                   active, and this extension follows that decision;
  *   page            { id, target?, match: [string], script: [logicalName] };
  *   matching        ANY `match` entry is a non-empty SUBSTRING of the url; the FIRST matching page in
  *                   manifest order wins; no wildcard, no regular expression, no fallback;
@@ -30,9 +32,6 @@ export const KEYS = Object.freeze({
 
 /** Keys every manifest must carry. */
 export const REQUIRED = Object.freeze(['id', 'version', 'engine', 'schema', 'pages']);
-
-/** Versions are major.minor.patch (the server's own rule). */
-const VERSION = /^\d+\.\d+\.\d+$/;
 
 /** A logical script name, mirroring `server/src/services/payload.js isScriptName`. */
 const SCRIPT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -89,13 +88,9 @@ export function validate(manifest, { delivered = null, hashes = null } = {}) {
       return { ok: false, error: 'payload_invalid', message: `the manifest is missing ${key}` };
     }
   }
-  if (!VERSION.test(manifest.version)) {
-    return {
-      ok: false,
-      error: 'payload_invalid',
-      message: `manifest.version is not major.minor.patch: ${manifest.version}`
-    };
-  }
+  // The version is NOT a format to police here: the local server is the authority on which version is
+  // active, and the extension accepts whatever label it delivered. `KEYS.version` above still requires a
+  // non-empty string, so a package can always be named; nothing below compares versions.
 
   const seen = new Set();
   for (const page of manifest.pages) {

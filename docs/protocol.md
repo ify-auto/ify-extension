@@ -72,8 +72,10 @@ session. Which scripts run, in which frame, and when, are the extension's decisi
 | `revoke` | `{ payloadId?, version? }` — withdraw only the version named |
 
 The extension verifies every script hash (SHA-256 of the delivered text) and the manifest's relationship to
-the scripts before it stores anything. A refusal leaves the previous package intact, and the result carries
-the code (`payload_invalid`, `payload_mismatch`, `payload_superseded`).
+the scripts before it stores anything. The VERSION is not a refusal: whatever the local server delivers —
+newer, the same, or an older one after a rollback — replaces the stored package, and the answer names the
+version it replaced as `previous`. A refusal leaves the previous package intact, and the result carries the
+code (`payload_invalid`, `payload_mismatch`).
 
 `signature` is the server's provenance metadata. The extension cannot verify Ed25519 without the trusted
 keys, so it reports `hashed: true` and `signature: true` — integrity, not a claim of authorship.

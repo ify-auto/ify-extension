@@ -1,7 +1,12 @@
 /**
  * PAYLOAD SYNCHRONIZATION — the one path a delivered package takes into this instance.
  *
- *   receive → validate shape → verify every script hash → compare versions → store → report
+ *   receive → validate shape → verify every script hash → store → report
+ *
+ * WHICH VERSION RUNS IS THE LOCAL SERVER'S DECISION, AND THIS EXTENSION FOLLOWS IT. A delivered package is
+ * stored exactly as delivered — a newer version, the same version, or an older one after a rollback — and
+ * nothing here compares versions or refuses one for being older. The package and its manifest must still
+ * name the same id and the same version, but that agreement is identity, not ordering.
  *
  * INTEGRITY IS CHECKED HERE, AUTHENTICITY IS NOT CLAIMED. A matching hash proves the bytes survived the
  * wire unchanged; it does not prove who released them. The local server already verified the delivery
@@ -24,7 +29,12 @@ export async function sha256(text) {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Compares two major.minor.patch versions: -1, 0 or 1. */
+/**
+ * Orders two version labels numerically (1.9.0 < 1.10.0).
+ *
+ * DIAGNOSTIC ONLY: no gate in this module uses it. The local server decides which version is active, and
+ * this extension stores whatever it delivers — including an older version after a rollback.
+ */
 export function compare(left, right) {
   const parts = (value) =>
     String(value ?? '')
@@ -116,16 +126,10 @@ export class Sync {
       return this.fail('payload_mismatch', `the manifest is ${input.manifest.version}, not ${version}`);
     }
 
-    // A stale delivery must never roll a newer package back: the store keeps the higher version — of the
-    // SAME payload. A different payload id is a different package, not an older one, so the comparison only
-    // applies when the stored package belongs to this id (a profile that once ran `blsify@1.5.1` and is now
-    // pointed at `live@1.0.0` must accept the new package).
-    const current = await this.store.read();
-    if (current && current.payloadId === payloadId && current.version && compare(version, current.version) < 0) {
-      return this.fail('payload_superseded', `version ${version} is older than the stored ${current.version}`, {
-        stored: current.version
-      });
-    }
+    // THE LOCAL SERVER DECIDES WHICH VERSION IS ACTIVE. Whatever version it delivers is stored — a newer
+    // one, the same one, or an older one after a rollback — so nothing is compared and nothing is refused
+    // for being older. The stored package is read only to REPORT what this delivery replaced.
+    const previous = await this.store.read();
 
     const scripts = {};
     for (const [name, source] of Object.entries(input.scripts)) {
@@ -161,6 +165,7 @@ export class Sync {
         synchronized: true,
         payloadId,
         version,
+        previous: previous?.version ?? null,
         scripts: Object.keys(record.scripts),
         hashed: true,
         signature: record.signature !== null,

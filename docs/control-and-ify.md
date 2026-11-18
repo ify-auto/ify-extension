@@ -242,13 +242,14 @@ Three notes that save an afternoon:
 The extension re-verifies everything before it stores anything:
 
 1. the `manifest` is validated against the delivered contract — top-level keys `id`, `version`, `engine`,
-   `schema`, `pages` and nothing else; `version` is `major.minor.patch`; each page has `id`, `match[]`,
+   `schema`, `pages` and nothing else; `version` is **any non-empty label the local server delivered**
+   (`3.0.0`, `1.0.0-rc.1`, …) and is never ordered or refused for being older; each page has `id`, `match[]`,
    `script[]`; scripts are **logical names** (`login`, never `scripts/login.js`);
 2. every script's SHA-256 must equal `hashes[name]` — a mismatch is `payload_mismatch` and nothing is stored;
-3. a package older than the stored one **for the same `payloadId`** is refused as `payload_superseded`. A
-   different payload id is never compared: a profile that once ran `blsify@1.5.0` may run `live@1.0.0`;
-4. the accepted package is persisted (`chrome.storage.local`), so a reconnect or a worker restart restores it
-   without a re-delivery.
+3. the accepted package is persisted (`chrome.storage.local`) **as delivered**. The local server decides which
+   version is active, so a newer version, the same version, or an **older one after a rollback** all replace
+   the stored package; the previous version is reported as `previous` and nothing is refused for ordering;
+4. the persisted package survives a reconnect or a worker restart without a re-delivery.
 
 `signature` is the local server's Ed25519 attestation over the delivered hashes. The extension cannot verify
 it without the trusted keys, so it reports `hashed: true` and `signature: true` — integrity, not a claim of
@@ -259,6 +260,7 @@ The answer names what was stored, and the same facts are reported as an EVENT st
 ```json
 { "ok": true, "endpoint": "payload", "action": "result", "replyTo": "CMD-…",
   "data": { "synchronized": true, "payloadId": "blsify", "version": "1.5.0",
+            "previous": "1.4.2",
             "scripts": ["diagnose"], "hashed": true, "signature": true, "pages": 1 } }
 ```
 
@@ -638,7 +640,7 @@ The manifest is the whole authority for matching, scripts, variables and events.
 | field | rule |
 |---|---|
 | top-level keys | `id`, `version`, `engine`, `schema`, `pages` — **only** these; an unknown key is `payload_invalid` |
-| `version` | `major.minor.patch` |
+| `version` | any non-empty version label the local server delivered (`3.0.0`, `1.0.0-rc.1`, …); never ordered or compared — the local server decides which version is active |
 | `pages[].id` | unique, non-empty |
 | `pages[].match[]` | **any** entry is a non-empty **substring** of the url. No wildcard, no regular expression, no fallback. The **first** matching page in manifest order wins |
 | `pages[].script[]` | ordered logical names, each present in the delivered `scripts` object |
