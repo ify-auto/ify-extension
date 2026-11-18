@@ -519,6 +519,11 @@ await IFY.cdp.enabled('Network');                     // { ok, domain, enabled }
 await sub.off();                                      // ends exactly this subscription
 ```
 
+* **`IFY.CDP` is the same handle.** A payload written against the earlier contract calls
+  `IFY.CDP.send(method, params)`; that `send` **is** `IFY.cdp.command`, and `IFY.CDP.on` / `IFY.CDP.enabled`
+  are the documented names. It is a naming alias only: the capability gate and the allowlist below are
+  unchanged, so a payload still has to declare `cdp.commands` (or `cdp`) before it can send anything.
+
 * **Two capabilities, not one.** `cdp.commands` gates `IFY.cdp.command`, `cdp.events` gates `IFY.cdp.on`.
   Declaring `"cdp"` grants both; declaring neither refuses both with `unsupported_capability`.
 * **Allowlist, not passthrough.** The engine sends only methods it names:

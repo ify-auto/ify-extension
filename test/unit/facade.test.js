@@ -199,6 +199,22 @@ check(
   fourth.posted.some((message) => message.use === 'cdp.command'),
   'cdp.command() is a request, never a direct call'
 );
+
+// THE COMPATIBILITY SPELLING: a payload written against `IFY.CDP.send(method, params)` reaches the SAME
+// `cdp.command` request, so the worker's capability gate and allowlist are still the only authority.
+check(
+  typeof fourth.window.IFY.CDP?.send === 'function',
+  'IFY.CDP.send is available (the earlier contract spelling)'
+);
+check(
+  fourth.window.IFY.CDP.send === fourth.window.IFY.cdp.command,
+  'and it is the same function as IFY.cdp.command, not a second path'
+);
+fourth.window.IFY.CDP.send('DOM.getDocument').catch(() => {});
+check(
+  fourth.posted.some((message) => message.use === 'cdp.command' && message.payload?.method === 'DOM.getDocument'),
+  'a CDP send() travels as the one cdp.command request'
+);
 const unsubscribing = subscription.off();
 check(
   fourth.posted.some((message) => message.use === 'cdp.unsubscribe'),
