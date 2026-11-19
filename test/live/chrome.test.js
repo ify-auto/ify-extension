@@ -926,7 +926,7 @@ try {
     schema: {
       variables: manifestV1.schema.variables,
       events: manifestV1.schema.events
-      // deliberately NO capabilities: this package may not use CDP at all
+      // deliberately NO capabilities: CDP needs none now (the page still never sees chrome.debugger)
     },
     pages: [
       // ORDER MATTERS: the FIRST matching page wins, so a specific page must precede the host-wide LIVE entry.
@@ -965,8 +965,8 @@ try {
     JSON.stringify(synchronizedStatus?.details ?? null).slice(0, 200)
   );
 
-  // -------------------------------- [13] capability restrictions in the page
-  section(14, 'a payload that declares no capability cannot use CDP');
+  // -------------------------------- [14] CDP with NO declaration and NO allowlist
+  section(14, 'a payload that declares no capability still has the whole debugger');
   const deniedOpened = await local.call('POST', '/api/extension/control', {
     extensionId: extensionA,
     action: 'open',
@@ -993,14 +993,20 @@ try {
     throw error;
   });
   check(
-    denied.attempts['cdp.command']?.code === 'unsupported_capability',
-    'IFY.cdp.command is refused without the capability',
+    denied.attempts['cdp.command']?.ok === true,
+    'IFY.cdp.command needs NO capability (the command reached the debugger)',
     JSON.stringify(denied.attempts['cdp.command'])
   );
   check(
-    denied.attempts['cdp.subscribe']?.code === 'unsupported_capability',
-    'IFY.cdp.on is refused without the capability',
+    denied.attempts['cdp.subscribe']?.ok === true,
+    'IFY.cdp.on needs NO capability',
     JSON.stringify(denied.attempts['cdp.subscribe'])
+  );
+  check(
+    denied.attempts.allowlisted?.code !== 'unsupported_command' &&
+      denied.attempts.allowlisted?.code !== 'unsupported_capability',
+    'a method outside the old allowlist is forwarded, never refused by this runtime',
+    JSON.stringify(denied.attempts.allowlisted)
   );
   check(denied.attempts.debugger?.ok === true, 'a page script cannot reach chrome.debugger', JSON.stringify(denied.attempts.debugger));
   await closePage(chromeAPort, '/site/denied');

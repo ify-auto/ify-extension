@@ -136,7 +136,7 @@ export const RELOAD = `
   await IFY.browser.reload(false);
 `;
 
-/** A capability the manifest does NOT declare: CDP must be refused in the page. */
+/** CDP needs no capability anymore; this script proves the page still cannot reach chrome.debugger itself. */
 export const DENIED = `
   window.__denied = { attempts: {} };
   const attempt = async (name, fn) => {

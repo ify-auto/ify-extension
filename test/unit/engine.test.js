@@ -1,9 +1,9 @@
 /**
  * Unit test: THE CDP ENGINE AND DOMAIN OWNERSHIP — with a stub `chrome.debugger`.
  *
- * What is pinned: a lease attaches once and detaches on the last release; a command outside the allowlist is
- * refused BY NAME; an unsupported domain is refused; a domain is enabled once for many owners and disabled
- * only when the last owner is gone; one owner's release never removes another owner's listener.
+ * What is pinned: a lease attaches once and detaches on the last release; ANY CDP method name is forwarded
+ * (no allowlist — a malformed name is `invalid_request`); a domain is enabled once for many owners and
+ * disabled only when the last owner is gone; one owner's release never removes another owner's listener.
  *
  * Run with: node test/unit/engine.test.js
  */
@@ -56,19 +56,22 @@ globalThis.chrome = {
   }
 };
 
-const { Engine, supported, domainOf } = await import('../../cdp/Engine.js');
+const { Engine, isMethodName, domainOf } = await import('../../cdp/Engine.js');
 const { Domains } = await import('../../cdp/Domains.js');
 const { IFYError } = await import('../../core/Errors.js');
 
 const engine = new Engine({ chrome: globalThis.chrome });
 const domains = new Domains({ engine });
 
-section(1, 'the command allowlist is explicit');
-check(supported('Runtime.evaluate') === true, 'Runtime.evaluate is supported');
-check(supported('Page.navigate') === true, 'Page.navigate is supported');
-check(supported('Runtime.compileScript') === false, 'a real CDP command outside the list is refused');
-check(supported('Nonsense.doThing') === false, 'an invented domain is refused');
-check(supported('Runtime') === false, 'a bare domain is not a command');
+section(1, 'there is no command allowlist — only the name shape is checked');
+check(isMethodName('Runtime.evaluate') === true, 'a normal method name is accepted');
+check(isMethodName('Runtime.compileScript') === true, 'a method outside the old list is accepted');
+check(isMethodName('Fetch.enable') === true, 'and a domain the runtime never auto-enables');
+check(isMethodName('Network.getResponseBody') === true, 'and a method the old list withheld');
+check(isMethodName('Nonsense.doThing') === true, "an invented domain is Chrome's to refuse, not ours");
+check(isMethodName('Runtime') === false, 'a bare domain is not a method');
+check(isMethodName('Runtime.') === false, 'a trailing dot is not a method');
+check(isMethodName('') === false && isMethodName(null) === false, 'and neither is an empty value');
 check(domainOf('Network.enable') === 'Network', 'the domain is derived from the method');
 
 section(2, 'a lease attaches once and detaches on the last release');
@@ -109,7 +112,19 @@ try {
 } catch (error) {
   unsupported = error;
 }
-check(unsupported instanceof IFYError && unsupported.code === 'unsupported_command', 'an unsupported command throws unsupported_command');
+check(unsupported === null, 'a method outside the old allowlist is forwarded, not refused');
+check(
+  debuggerState.commands[debuggerState.commands.length - 1].method === 'Runtime.compileScript',
+  'and it reaches Chrome under its own name'
+);
+
+let malformed = null;
+try {
+  await engine.send(44, 'Runtime', {});
+} catch (error) {
+  malformed = error;
+}
+check(malformed instanceof IFYError && malformed.code === 'invalid_request', 'a bare domain is invalid_request');
 
 let detachedSend = null;
 try {

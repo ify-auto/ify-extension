@@ -265,7 +265,7 @@ The answer names what was stored, and the same facts are reported as an EVENT st
 ```
 
 From then on the **manifest is the authority** for page matching, script assignment, script order, event
-declarations and capabilities. The extension never runs a script that does not belong to the accepted
+declarations and proxy access. The extension never runs a script that does not belong to the accepted
 manifest, and a script name the package does not carry is `script_missing` — reported, not skipped silently.
 
 ## 5. Endpoint 3 — EVENT (extension → local server)
@@ -390,7 +390,8 @@ Injector (worker)                              page
 
 * `window.IFY` is a **forwarding shell** installed by `chrome.scripting`. It holds no session, no variable, no
   mailbox and no debugger privilege — it can only post a message and settle one promise per request id.
-* Every decision (capability, allowlist, correlation, cleanup) happens in the worker in `runtime/IFY.js`.
+* Every decision (correlation, the attach lifecycle, subscription ownership, cleanup) happens in the worker
+  in `runtime/IFY.js`.
 * The request's identity comes from **Chrome**, not from the page: `port.sender` carries the tab, the frame
   and the DOCUMENT id, and the facade's `token` names the exact script. A page cannot borrow another
   document's runtime by guessing ids, and a document that navigated away cannot speak at all — its Port is
@@ -485,7 +486,7 @@ belongs to is gone with the document, and a late call on an ended execution is r
 instead of acting on the next document with the previous page's identifiers.
 
 They need no manifest capability — a payload already runs in that document, so a DOM query is not a privilege
-escalation. A *trusted* input event is a different thing and does need one: see `IFY.cdp` below.
+escalation. A *trusted* input event goes through `IFY.cdp` instead (which needs none either): see below.
 
 ### 8.6 Browser — Chrome-level operations
 
@@ -503,53 +504,48 @@ extension decides that, not the caller.
 Only absolute `http(s)` urls are accepted (`invalid_request` otherwise). Navigation destroys the execution that
 asked for it, so treat `navigate`/`reload` as the last call of a script.
 
-### 8.7 CDP — optional, declared, reference-counted
+### 8.7 CDP — the raw `chrome.debugger` interface
+
+`IFY.cdp` is a thin, correlated wrapper around `chrome.debugger`. **There is no method allowlist and no
+manifest capability**: any method Chrome accepts is sent, and any event the attached target emits can be
+subscribed to.
 
 ```js
-// manifest:  "schema": { "capabilities": ["cdp.events"] }
-const sub = await IFY.cdp.on('Network.requestWillBeSent', (params, method) => {
-  // params.request.url, params.type, … — delivered to THIS execution only
+const cookies = await IFY.cdp.command('Network.getAllCookies');
+const body    = await IFY.cdp.command('Network.getResponseBody', { requestId: '1234.5' });
+
+await IFY.cdp.command('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+const paused = await IFY.cdp.on('Fetch.requestPaused', async (params) => {
+  await IFY.cdp.command('Fetch.continueRequest', { requestId: params.requestId });
 });
 
-await IFY.cdp.command('Network.enable');              // needs "cdp.commands"
-const shot = await IFY.cdp.command('Page.captureScreenshot', { format: 'png' });
+await IFY.cdp.command('Debugger.enable');
 await IFY.cdp.command('Input.dispatchMouseEvent', { type: 'mousePressed', x: 40, y: 120, button: 'left', clickCount: 1 });
-
 await IFY.cdp.enabled('Network');                     // { ok, domain, enabled } for this target
-await sub.off();                                      // ends exactly this subscription
+await paused.off();                                    // ends exactly this subscription
 ```
 
-* **`IFY.CDP` is the same handle.** A payload written against the earlier contract calls
-  `IFY.CDP.send(method, params)`; that `send` **is** `IFY.cdp.command`, and `IFY.CDP.on` / `IFY.CDP.enabled`
-  are the documented names. It is a naming alias only: the capability gate and the allowlist below are
-  unchanged, so a payload still has to declare `cdp.commands` (or `cdp`) before it can send anything.
-
-* **Two capabilities, not one.** `cdp.commands` gates `IFY.cdp.command`, `cdp.events` gates `IFY.cdp.on`.
-  Declaring `"cdp"` grants both; declaring neither refuses both with `unsupported_capability`.
-* **Allowlist, not passthrough.** The engine sends only methods it names:
-
-  | domain | commands a payload may send |
-  |---|---|
-  | `Runtime` | `enable`, `disable`, `evaluate`, `callFunctionOn`, `addBinding`, `releaseObject`, `getProperties` |
-  | `Page` | `enable`, `disable`, `navigate`, `reload`, `getFrameTree`, `getNavigationHistory`, `bringToFront`, `captureScreenshot` |
-  | `DOM` | `enable`, `disable`, `getDocument`, `querySelector`, `querySelectorAll`, `getOuterHTML`, `describeNode` |
-  | `Network` | `enable`, `disable`, `getAllCookies`, `getCookies`, `setCookie` |
-  | `Log`, `Console` | `enable`, `disable` |
-  | `Input` | `dispatchMouseEvent`, `dispatchKeyEvent`, `insertText` |
-  | `Emulation` | `setDeviceMetricsOverride`, `clearDeviceMetricsOverride`, `setTimezoneOverride`, `setUserAgentOverride` |
-  | `Target` | `getTargets`, `attachToTarget`, `detachFromTarget`, `setAutoAttach`, `setDiscoverTargets` |
-
-  Anything else is `unsupported_command`, by name, before anything is sent.
-* **Subscriptions only for domains with an event stream**: `Runtime`, `Page`, `DOM`, `Network`, `Log`. A method
-  that is not `Domain.event` is `invalid_request`. The handler receives `(params, method)`.
-* **Enabled on first use.** `IFY.cdp.command` acquires the domain before sending; `IFY.cdp.on` acquires it
-  before listening. `Input` and `Emulation` publish no `enable` and are never acquired — acquiring them is what
-  once made every input command fail.
-* **Reference-counted per target.** Two executions may hold the same domain; `off()` removes only the caller's
-  listener, and the domain is disabled only when the last owner releases it. Detaching a tab clears every
-  listener and every pending command of that target.
-* **Nothing is on by default.** A payload that never touches `IFY.cdp` ends its injection detached, with no
-  domain enabled and no listener installed.
+* **`IFY.cdp` only.** The earlier `IFY.CDP` spelling has been removed; `IFY.CDP` is `undefined`. The interface
+  is `IFY.cdp.command` / `IFY.cdp.on` / `IFY.cdp.enabled`.
+* **Passthrough.** `IFY.cdp.command(method, params)` is `chrome.debugger.sendCommand` with correlation and a
+  timeout. Chrome is the authority: an unknown or unsupported method is answered by Chrome
+  (`cdp_command_failed` with its message), not filtered here. Only the NAME SHAPE (`Domain.method`) is checked,
+  so a typo is `invalid_request` before anything is sent.
+* **Subscriptions are `Domain.event` names**, any domain. The handler receives `(params, method)`. A name that
+  is not `Domain.event` is `invalid_request`.
+* **Enabled on first use — where this runtime can own the domain.** The domains it knows how to acquire and
+  disable with reference counts are `Runtime`, `Page`, `DOM`, `Network`, `Log`. Any other domain (`Fetch`,
+  `Debugger`, `Storage`, `Network` bodies, …) is **yours to enable**: call `<Domain>.enable` before you depend
+  on its events. Subscribing does not pretend to own it, and ending the subscription does not disable it.
+* **Attached on first use.** The first command or subscription of an execution attaches `chrome.debugger` to
+  its tab and keeps the session for that execution, so node ids / object ids / execution contexts stay valid.
+  A payload that never touches `IFY.cdp` ends its injection fully detached. The extension detaches when the
+  script is done with CDP or the execution ends.
+* **Reference-counted per target.** Two executions may hold the same domain; `off()` removes only the
+  caller's listener, and an owned domain is disabled only when the last owner releases it. Two executions
+  may also share one attach. Detaching a tab clears every listener and every pending command of that target.
+* **Bounded.** Every command settles within 90 s (`cdp_command_failed`); an external detach is `cdp_detached`
+  and the next call re-attaches once.
 
 ### 8.8 Proxy — a profile operation
 
@@ -605,8 +601,8 @@ document matched  ─▶ execution #1 (script "diagnose") ─▶ returns
 | `IFY.browser.url` | read from the page | nothing |
 | `IFY.browser.navigate/reload` | one CDP consumer, `Page.navigate` / `Page.reload`, released | nothing |
 | `IFY.browser.open` | `chrome.tabs.create` | nothing |
-| `IFY.cdp.command` | allowlist + capability + domain acquire + `sendCommand` (attaches on first use) | nothing |
-| `IFY.cdp.on` | capability + domain acquire + listener owned by this execution | nothing |
+| `IFY.cdp.command` | pass-through to `chrome.debugger.sendCommand` (+ domain acquire where the runtime owns the domain; attaches on first use) | nothing |
+| `IFY.cdp.on` | pass-through subscription, listener owned by this execution | nothing |
 | `IFY.cdp.enabled` | asks the Domains registry | nothing |
 
 Only four uses ever leave the browser. Everything else is decided and performed inside the extension or in the
@@ -628,8 +624,7 @@ The manifest is the whole authority for matching, scripts, variables and events.
         "password": { "type": "string", "required": true }
       }
     },
-    "events": [ { "type": "health", "data": {} } ],
-    "capabilities": ["cdp.events"]
+    "events": [ { "type": "health", "data": {} } ]
   },
   "pages": [
     {
@@ -652,7 +647,7 @@ The manifest is the whole authority for matching, scripts, variables and events.
 | `pages[].target` | the url a run opens first (used by the server's `open`, never a matching rule) |
 | `schema.variables` | the tree `IFY.variables.get` may read, and the source of short-name normalisation |
 | `schema.events[].type` | an event type `IFY.event.send` may emit. An optional `name` supplies the generated-name pattern |
-| `schema.capabilities` | `"cdp"`, `"cdp.commands"`, `"cdp.events"`, `"proxy"`. Absent means *an ordinary page script* — the default, and the cheapest |
+| `schema.capabilities` | `"proxy"` is the only ENFORCED entry (`IFY.proxy`). `"cdp"` / `"cdp.commands"` / `"cdp.events"` are accepted and reported for older manifests, but CDP needs **no** declaration. Absent means no proxy access. |
 
 Matching is only the first gate. A document is injected when **all** of these hold:
 
@@ -680,8 +675,7 @@ one event, CDP events allowed:
   "id": "demo", "version": "1.0.0", "engine": "1.0.0",
   "schema": {
     "variables": { "account": { "email": { "type": "string", "required": true } } },
-    "events": [ { "type": "booking.started", "data": {} } ],
-    "capabilities": ["cdp.events"]
+    "events": [ { "type": "booking.started", "data": {} } ]
   },
   "pages": [ { "id": "APP", "target": "https://example.com/app",
                "match": ["example.com/app"], "script": ["open", "watch"] } ]
@@ -742,8 +736,7 @@ local server's, unchanged.
 
 | code | raised when |
 |---|---|
-| `unsupported_capability` | `IFY.cdp`/`IFY.proxy` used without the manifest declaration |
-| `unsupported_command` | a CDP method outside the allowlist, or a domain a payload may not use |
+| `unsupported_capability` | `IFY.proxy` used without the manifest's `proxy` declaration |
 | `invalid_request` | a missing selector, a non-`http(s)` url, a bad mailbox filter |
 | `undeclared_event_type` | `IFY.event.send` for a type the manifest does not declare |
 | `unauthorized` | the **session** did not agree to that event type |
@@ -778,7 +771,7 @@ local server's, unchanged.
 | `profile_required` on a variable read | the session has no local profile bound | bind the profile on the session, then CONTROL `config` |
 | `unauthorized` on an event | the type is missing from the session agreement | the active manifest's `schema.events` |
 | `execution_stale` mid-flow | the page navigated under the script | treat navigation as terminal; re-run on the new document |
-| `unsupported_command` for a real CDP method | it is not in the allowlist | section 8.7's table |
+| `unsupported_command` never appears | CDP has no allowlist any more | a real method is passed through; Chrome's own refusal is `cdp_command_failed` |
 | `cdp_attach_failed` on a real page | another debugger owns the tab | close DevTools; the payload itself keeps working |
 | an iframe never runs the payload | the frame is cross-origin, or Chrome would not inject into it | `frame_unavailable` is reported, never guessed |
 

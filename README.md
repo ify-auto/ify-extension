@@ -68,8 +68,9 @@ connect ─▶ hello (identity) ─▶ ready ─▶ PAYLOAD package ─▶ CONTR
   `IFY.context`/`variables`/`mailbox`/`event`/`dom` call run with the debugger detached.
 * **No permanently attached debugger.** `IFY.cdp` acquires a consumer for the execution, releases it when
   the payload's script is done with CDP (immediately if it never subscribed), and detaches on the last one.
-* **No raw debugger in a page.** A payload reaches CDP only through `IFY.cdp`, which checks the
-  allowlist AND a manifest capability. The page itself only has a forwarding shell.
+* **No raw debugger in a page.** A payload reaches CDP only through `IFY.cdp`, in the worker: the full
+  `chrome.debugger` interface (no allowlist, no capability declaration). The page itself only has a
+  forwarding shell.
 * **No payload-owned session.** The page cannot name a session or a run; both come from CONTROL `start`,
   and a request is attributed to the DOCUMENT its Port belongs to.
 * **No duplicate execution.** One document (`tab:frame:documentId:url:page`) is injected once.

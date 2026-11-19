@@ -484,21 +484,6 @@ function bootstrap(config) {
     }
   });
 
-  /**
-   * `IFY.CDP` — the compatibility spelling of `IFY.cdp`.
-   *
-   * A payload written against the earlier contract calls `IFY.CDP.send(method, params)`; `send` here IS
-   * `IFY.cdp.command`, and `on` / `enabled` are the documented names. This is a naming alias, not a second
-   * implementation: the worker applies the manifest capability gate (`cdp.commands` / `cdp`) and the CDP
-   * allowlist exactly as it does for `IFY.cdp`, so nothing here widens what a payload may do.
-   */
-  const cdpCompat = Object.freeze({
-    send: cdpHandle.command,
-    command: cdpHandle.command,
-    on: cdpHandle.on,
-    enabled: cdpHandle.enabled
-  });
-
   /** DOM: performed in this document, never through the debugger. */
   const domHandle = Object.freeze({
     query: function (selector) {
@@ -601,6 +586,7 @@ function bootstrap(config) {
     'mailbox',
     'mail',
     'cdp',
+    // The removed CDP alias: `IFY.CDP` must be ABSENT, not a variable path named "CDP".
     'CDP',
     'dom',
     'browser',
@@ -624,7 +610,6 @@ function bootstrap(config) {
       if (property === 'mailbox') return mailboxHandle;
       if (property === 'mail') return mailHandle;
       if (property === 'cdp') return cdpHandle;
-      if (property === 'CDP') return cdpCompat;
       if (property === 'dom') return domHandle;
       if (property === 'browser') return browserHandle;
       if (property === 'proxy') return proxyHandle;

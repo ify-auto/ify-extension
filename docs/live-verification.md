@@ -92,9 +92,9 @@ that session so the extension really saw a commit while another debugger owned t
 
 Identity (`EXT-…` issued, `CONN-…`, restart persistence), PAYLOAD verification and update, CONTROL
 acknowledge→result, `IFY.context`/`variables`/`mailbox`/`event`, `IFY.browser.navigate`/`reload` (real
-`Page.navigate`/`Page.reload`), capability refusal (`unsupported_capability` without a declaration), a page
-that cannot reach `chrome.debugger`, CONTROL `stop`, a session started from the cPanel route, and two
-profiles isolated from each other — all still pass.
+`Page.navigate`/`Page.reload`), CDP with no capability declaration and no allowlist, a page that cannot
+reach `chrome.debugger`, CONTROL `stop`, a session started from the cPanel route, and two profiles isolated
+from each other — all still pass.
 
 ## 3. Defects found and fixed by this verification (historical record)
 

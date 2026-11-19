@@ -5,8 +5,10 @@
  *   - the execution context (extension, session, payload, execution, page, tab, frame, document);
  *   - request correlation: every `variables.get` / `mailbox.get` / `proxy.rotate` becomes ONE correlated
  *     EVENT message, and the answer resolves exactly the promise that asked;
- *   - capability gating: CDP and proxy access require a manifest declaration, and a method outside the
- *     CDP allowlist is refused here as well as in the engine;
+ *   - CDP: `IFY.cdp` is a thin wrapper around `chrome.debugger` with NO method allowlist and NO manifest
+ *     capability — any method Chrome accepts is sent, and any event the target emits can be subscribed to;
+ *     only the attach lifecycle, correlation, timeouts and subscription ownership are added here;
+ *   - proxy gating: `IFY.proxy` still requires the manifest's `proxy` capability;
  *   - subscription ownership: a CDP event listener belongs to this execution, and ending the execution
  *     removes exactly those listeners and nothing else;
  *   - lifecycle: `dispose()` releases subscriptions, domains and pending requests.
@@ -19,7 +21,7 @@
 
 import { IFYError } from '../core/Errors.js';
 import { ERRORS, USES } from '../core/Protocol.js';
-import { DOMAINS, COMMAND_DOMAINS, EVENT_DOMAINS, supported, domainOf } from '../cdp/Engine.js';
+import { DOMAINS, domainOf, isMethodName } from '../cdp/Engine.js';
 import { isPlain, isText } from '../core/Errors.js';
 
 /** The uses a page may ask for. Anything else is refused by name. */
@@ -45,15 +47,8 @@ const ALLOWED_USES = new Set([
   'proxy.clear'
 ]);
 
-/** The domains a payload may COMMAND (page interaction included). */
-const COMMAND_SET = new Set(COMMAND_DOMAINS);
-/** The domains a payload may SUBSCRIBE to (only those with an event stream). */
-const EVENT_SET = new Set(EVENT_DOMAINS);
-/** The domains this runtime can ENABLE for an owner. `Input`/`Emulation` need no enabling. */
+/** The domains this runtime can ENABLE for an owner. Everything else is the payload's to enable. */
 const ENABLEABLE = new Set(DOMAINS);
-
-/** A CDP event name: `Domain.eventName`. */
-const EVENT_NAME = /^[A-Za-z][A-Za-z0-9]*\.[A-Za-z][A-Za-z0-9]*$/;
 
 export class IFY {
   /**
@@ -295,31 +290,26 @@ export class IFY {
   }
 
   /**
-   * Optional CDP access — the ONLY capability in IFY that acquires the debugger.
+   * CDP — a thin wrapper around `chrome.debugger`, with NO allowlist and NO capability.
    *
-   * A `command` acquires ONE consumer for the duration of that command, so concurrent commands share the
-   * attachment and the last one releases it. A `subscribe` acquires ONE consumer that lives until the
-   * subscription ends (or the execution does), because the events only exist while the target is attached.
-   * Both require the manifest to declare the capability, and a domain is enabled on FIRST USE only.
+   * `command` sends ANY method Chrome accepts; `subscribe` listens to ANY event the target emits. The
+   * runtime adds only what a page cannot do for itself: the attach lifecycle (first use attaches, the
+   * session stays for the execution), correlation, timeouts, and subscription ownership (a listener belongs
+   * to ONE execution and is removed when it ends).
+   *
+   * Domain ownership is separate from permission: the domains this runtime knows how to enable (`DOMAINS`)
+   * are acquired/disabled with reference counts; any other domain (`Fetch`, `Debugger`, `Storage`, …) is the
+   * payload's to enable with `<Domain>.enable` before it subscribes to that domain's events.
    */
   get cdp() {
     const runtime = this;
     return Object.freeze({
       command: async (method, params = {}) => {
         runtime.assert();
-        if (runtime.allows('cdp.commands') !== true) {
-          throw new IFYError(
-            ERRORS.unsupported_capability,
-            'the active payload does not declare the cdp.commands capability'
-          );
-        }
-        if (!supported(method)) {
-          throw new IFYError(ERRORS.unsupported_command, `"${method}" is not a command this runtime supports`);
+        if (!isMethodName(method)) {
+          throw new IFYError(ERRORS.invalid_request, 'cdp.command(method, params) takes a CDP method name like DOM.getDocument');
         }
         const domain = domainOf(method);
-        if (!COMMAND_SET.has(domain)) {
-          throw new IFYError(ERRORS.unsupported_command, `the ${domain} domain is not available to a payload`);
-        }
         const command = method.slice(method.indexOf('.') + 1);
 
         /**
@@ -329,8 +319,8 @@ export class IFY {
          */
         const run = async () => {
           await runtime.holdCdP('cdp.command');
-          // ONLY an ENABLEABLE domain is acquired. `Input` and `Emulation` publish no enable/disable and need
-          // no ownership: acquiring them made every input command fail as `unsupported_command`.
+          // ONLY a domain this runtime can own is acquired here. Every other domain is left untouched: the
+          // command is forwarded as-is and Chrome is the authority on whether it exists.
           if (command !== 'enable' && command !== 'disable' && ENABLEABLE.has(domain)) {
             const acquired = await runtime.domains.acquire(runtime.owner(), runtime.execution.tabId, domain, {
               sessionId: runtime.attach()
@@ -360,20 +350,11 @@ export class IFY {
       /** One event subscription, owned by this execution. A duplicate method replaces the previous one. */
       subscribe: async (method, id) => {
         runtime.assert();
-        if (runtime.allows('cdp.events') !== true) {
-          throw new IFYError(
-            ERRORS.unsupported_capability,
-            'the active payload does not declare the cdp.events capability'
-          );
-        }
-        if (!isText(method) || !EVENT_NAME.test(method.trim())) {
+        if (!isMethodName(method)) {
           throw new IFYError(ERRORS.invalid_request, 'cdp.on() takes a CDP event name like Network.requestWillBeSent');
         }
         const wanted = method.trim();
         const domain = domainOf(wanted);
-        if (!EVENT_SET.has(domain)) {
-          throw new IFYError(ERRORS.unsupported_command, `the ${domain} domain is not available to a payload`);
-        }
         const tag = isText(id) ? id.trim() : null;
         if (!tag) throw new IFYError(ERRORS.invalid_request, 'a subscription needs an id');
 
@@ -381,10 +362,16 @@ export class IFY {
         // exist while the target is attached, and the target stays attached while this execution lives — the
         // subscription ending does not detach a session a later command of the same payload may still need.
         await runtime.holdCdP('cdp.subscribe');
-        const acquired = await runtime.domains.acquire(runtime.owner(), runtime.execution.tabId, domain, {
-          sessionId: runtime.attach()
-        });
-        if (acquired.ok !== true) throw new IFYError(acquired.error, acquired.message);
+
+        // Only a domain this runtime can own is enabled here. A raw domain (`Fetch`, `Debugger`, …) is the
+        // payload's to enable itself; subscribing does not pretend to own it.
+        const owned = ENABLEABLE.has(domain);
+        if (owned) {
+          const acquired = await runtime.domains.acquire(runtime.owner(), runtime.execution.tabId, domain, {
+            sessionId: runtime.attach()
+          });
+          if (acquired.ok !== true) throw new IFYError(acquired.error, acquired.message);
+        }
 
         // One listener per execution+method: a second subscription replaces the first rather than doubling.
         runtime.engine.unlisten({
@@ -402,7 +389,7 @@ export class IFY {
         });
 
         runtime.subscriptions.set(tag, { method: wanted, domain });
-        runtime.execution.domains.set(domain, true);
+        runtime.execution.domains.set(domain, owned);
         runtime.execution.subscribe(wanted, () => {
           runtime.engine.unlisten({
             tabId: runtime.execution.tabId,
@@ -410,7 +397,10 @@ export class IFY {
             owner: runtime.execution.id,
             sessionId: runtime.attach()
           });
-          runtime.domains.release(runtime.owner(), runtime.execution.tabId, domain, { sessionId: runtime.attach() });
+          // Only a domain this runtime owns is released here; a raw domain was never acquired by it.
+          if (owned) {
+            runtime.domains.release(runtime.owner(), runtime.execution.tabId, domain, { sessionId: runtime.attach() });
+          }
           runtime.subscriptions.delete(tag);
         });
 

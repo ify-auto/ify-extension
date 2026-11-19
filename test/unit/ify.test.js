@@ -2,8 +2,8 @@
  * Unit test: IFY — the abstract runtime the payload is written against.
  *
  * It pins what a payload author can rely on: the request context carries the LOCAL SERVER's run id, a
- * refusal keeps the server's own code, CDP is gated by the manifest declaration, subscriptions belong to
- * one execution, and two concurrent runtimes never receive each other's answers.
+ * refusal keeps the server's own code, CDP is the raw debugger interface with NO manifest declaration,
+ * subscriptions belong to one execution, and two concurrent runtimes never receive each other's answers.
  *
  * Run with: node test/unit/ify.test.js
  */
@@ -231,30 +231,27 @@ check(agreement !== null, 'a type the runtime cannot name is refused');
 
 
 
-section(6, 'CDP is gated by the manifest declaration');
-const gated = build({ usePlain: true });
-let capability = null;
-try {
-  await gated.runtime.cdp.command('Network.getAllCookies', {});
-} catch (error) {
-  capability = error;
-}
-check(capability?.code === 'unsupported_capability', 'a payload that declares nothing cannot use CDP');
-check(gated.dispatcher.calls.length === 0, 'and no request left the runtime');
+section(6, 'CDP needs NO manifest declaration');
+const plain = build({ usePlain: true });
+await plain.runtime.cdp.command('Network.getAllCookies', {});
+check(plain.engine.sent[0]?.method === 'Network.getAllCookies', 'a payload that declares nothing can use CDP');
+check(plain.domains.acquired[0]?.domain === 'Network', 'and the domain it owns is acquired');
 
-section(7, 'a declared payload may command and subscribe, and cleanup is its own');
+section(7, 'ANY CDP method is passed through, and cleanup is its own');
 const capable = build();
-let unsupported = null;
-try {
-  await capable.runtime.cdp.command('Runtime.compileScript', {});
-} catch (error) {
-  unsupported = error;
-}
-check(unsupported?.code === 'unsupported_command', 'a method outside the allowlist is refused');
+await capable.runtime.cdp.command('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
+check(capable.engine.sent[0].method === 'Fetch.enable', 'a method outside the old allowlist is sent as-is');
+check(capable.domains.acquired.length === 0, 'and a domain the runtime does not own is not acquired');
+
+const malformed = await capable.runtime.cdp
+  .command('Runtime', {})
+  .then(() => null)
+  .catch((error) => error);
+check(malformed?.code === 'invalid_request', 'a bare domain is invalid_request, not unsupported_command');
 
 await capable.runtime.cdp.command('Network.getAllCookies', {});
-check(capable.domains.acquired[0].domain === 'Network', 'the domain is acquired on first use');
-check(capable.engine.sent[0].method === 'Network.getAllCookies', 'and the command is sent');
+check(capable.domains.acquired[0].domain === 'Network', 'an owned domain is acquired on first use');
+check(capable.engine.sent[1].method === 'Network.getAllCookies', 'and the command is sent');
 
 const subscription = await capable.runtime.cdp.subscribe('Network.requestWillBeSent', 'SUB-1');
 check(subscription.ok === true && subscription.id === 'SUB-1', 'a subscription is created');
@@ -271,6 +268,16 @@ check(
   'which removes this execution’s listener'
 );
 check(capable.domains.released.length === 1, 'and releases the domain it acquired');
+
+const rawSubscription = await capable.runtime.cdp.subscribe('Fetch.requestPaused', 'SUB-RAW');
+check(rawSubscription.ok === true, 'a subscription on a domain the runtime does not own is accepted');
+check(
+  capable.domains.acquired.every((entry) => entry.domain !== 'Fetch'),
+  'and it does not pretend to own that domain'
+);
+const rawRemoved = await capable.runtime.cdp.unsubscribe('SUB-RAW');
+check(rawRemoved.removed === true, 'and it can be removed');
+check(capable.domains.released.length === 1, 'releasing it does not release a domain it never acquired');
 
 section(8, 'ending an execution releases exactly its own ownership');
 const disposed = build();

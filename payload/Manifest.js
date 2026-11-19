@@ -14,9 +14,10 @@
  *                   manifest order wins; no wildcard, no regular expression, no fallback;
  *   scripts         logical names only (`login`, never `scripts/login.js`), resolved through the package.
  *
- * ADDITIVE, OPTIONAL, AND NEVER REQUIRED: `schema.capabilities` — a payload that wants CDP or proxy
- * access declares it there (`['cdp', 'proxy']`). A payload that declares nothing runs as an ordinary page
- * script, exactly as it does today. No existing manifest gains or loses a meaning.
+ * `schema.capabilities` — a payload that wants PROXY access declares it there (`['proxy']`). **CDP needs no
+ * declaration**: `IFY.cdp` is the raw `chrome.debugger` interface (no allowlist, no capability). The list is
+ * reported in status for diagnostics; a payload that declares nothing runs as an ordinary page script and
+ * still has `IFY.cdp`.
  */
 
 import { isPlain, isText } from '../core/Errors.js';
@@ -36,7 +37,12 @@ export const REQUIRED = Object.freeze(['id', 'version', 'engine', 'schema', 'pag
 /** A logical script name, mirroring `server/src/services/payload.js isScriptName`. */
 const SCRIPT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-/** Capabilities this runtime understands. */
+/**
+ * The capability names a manifest may declare.
+ *
+ * Only `proxy` is ENFORCED (`IFY.proxy`). The `cdp*` names are accepted and reported for older manifests,
+ * but CDP no longer consults them: `IFY.cdp` is the raw `chrome.debugger` interface.
+ */
 export const CAPABILITIES = Object.freeze(['cdp', 'cdp.commands', 'cdp.events', 'proxy', 'browser']);
 
 const DESCRIBE = { string: 'a non-empty string', object: 'an object', array: 'an array' };
@@ -216,7 +222,10 @@ export class Manifest {
     return Array.isArray(this.data.pages) ? this.data.pages : [];
   }
 
-  /** `schema.capabilities` as a string array. Absent means "an ordinary page script". */
+  /**
+   * `schema.capabilities` as a string array. Absent means "declares nothing" — which no longer withholds
+   * CDP; it only withholds `IFY.proxy`.
+   */
   capabilities() {
     const declared = this.schema.capabilities;
     if (!Array.isArray(declared)) return [];
@@ -226,7 +235,8 @@ export class Manifest {
   /**
    * Whether a payload declared a capability.
    *
-   * `cdp` implies both CDP halves; a payload may instead declare only `cdp.events` or `cdp.commands`.
+   * ENFORCED for `proxy` only. `IFY.cdp` does not consult this: CDP is the raw debugger interface now.
+   * `cdp` still implies both CDP halves for REPORTING, so an older manifest describes itself correctly.
    */
   allows(capability) {
     const declared = this.capabilities();

@@ -112,10 +112,10 @@ check(resolved.scripts[0].source === 'void 0;', 'with the delivered source');
 check(instance.scripts(manifest.pages[0], { diagnose: 'x' }).error === 'script_missing', 'a missing source is script_missing');
 
 section(5, 'capabilities are additive and optional');
-check(instance.allows('cdp') === true, 'a declared cdp capability is allowed');
+check(instance.allows('cdp') === true, 'a declared cdp capability is still REPORTED');
 check(instance.allows('cdp.events') === true && instance.allows('cdp.commands') === true, 'cdp implies both halves');
 const plain = new M.Manifest({ ...manifest, schema: { ...manifest.schema, capabilities: undefined } });
-check(plain.allows('cdp') === false, 'a payload that declares nothing has no CDP access');
+check(plain.allows('cdp') === false, 'and nothing is declared for CDP (which no longer needs a declaration)');
 check(plain.capabilities().length === 0, 'and no capabilities are reported');
 
 section(6, 'events and variables are read from schema');

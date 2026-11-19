@@ -8,16 +8,18 @@
  *     first operation that genuinely needs CDP acquires a consumer.
  *   - concurrent attach requests: two operations needing the same tab SHARE one `chrome.debugger.attach`,
  *     and one release never detaches a target another consumer is still using.
- *   - sending one allowlisted CDP command to one target (or its flattened child session), bounded, with the
- *     command settled by a structured error when the target goes away underneath it;
- *   - receiving CDP events and routing them to the listeners that asked for them;
- *   - an explicit COMMAND ALLOWLIST. `chrome.debugger` does not expose every CDP domain, so an unknown or
- *     unsupported method is refused BY NAME instead of being forwarded in hope.
+ *   - sending one CDP command to one target (or its flattened child session), bounded, with the command
+ *     settled by a structured error when the target goes away underneath it;
+ *   - receiving CDP events and routing them to the listeners that asked for them.
+ *
+ * THERE IS NO ALLOWLIST. Any method Chrome accepts for `chrome.debugger.sendCommand` is forwarded; any event
+ * the target emits can be delivered. Only the NAME SHAPE (`Domain.method`) is checked, so a typo is reported
+ * as `invalid_request` instead of being handed to Chrome. The debugger is the authority on what it supports.
  *
  * WHAT IT DELIBERATELY DOES NOT DO
- *   - it never enables a domain by itself: `cdp/Domains.js` owns enable/disable with reference counts;
- *   - it never exposes debugger access to a page: a payload reaches it only through `IFY.cdp`, which checks
- *     the manifest capability first;
+ *   - it never enables a domain by itself: `cdp/Domains.js` owns enable/disable with reference counts (for
+ *     the domains the runtime knows how to own); every other domain is the payload's to enable;
+ *   - it never exposes debugger access to a page: a payload reaches it only through `IFY.cdp`, in the worker;
  *   - it never evaluates payload code. Injection and the IFY request lane are served by `bridge/`, which
  *     holds no debugger at all and is what makes a payload run with the debugger detached.
  */
@@ -25,41 +27,27 @@
 import { IFYError } from '../core/Errors.js';
 import { ERRORS } from '../core/Protocol.js';
 
-/** The CDP methods this runtime will send. Everything else is refused explicitly. */
-export const COMMANDS = Object.freeze({
-  Runtime: ['enable', 'disable', 'evaluate', 'callFunctionOn', 'addBinding', 'releaseObject', 'getProperties'],
-  Page: ['enable', 'disable', 'navigate', 'reload', 'getFrameTree', 'getNavigationHistory', 'bringToFront', 'captureScreenshot'],
-  DOM: ['enable', 'disable', 'getDocument', 'querySelector', 'querySelectorAll', 'getOuterHTML', 'describeNode'],
-  Network: ['enable', 'disable', 'getAllCookies', 'getCookies', 'setCookie'],
-  Log: ['enable', 'disable'],
-  Console: ['enable', 'disable'],
-  Input: ['dispatchMouseEvent', 'dispatchKeyEvent', 'insertText'],
-  Emulation: ['setDeviceMetricsOverride', 'clearDeviceMetricsOverride', 'setTimezoneOverride', 'setUserAgentOverride'],
-  Target: ['getTargets', 'attachToTarget', 'detachFromTarget', 'setAutoAttach', 'setDiscoverTargets']
-});
-
-/** The domains this runtime will ENABLE for a payload subscription (each has `enable`/`disable`). */
+/**
+ * The domains this runtime can ENABLE for an owner (reference-counted in `./Domains.js`).
+ *
+ * This is NOT a permission list. `IFY.cdp.command` sends ANY method Chrome accepts. A domain named here is
+ * simply one whose `enable`/`disable` this runtime knows how to own automatically; every other domain is the
+ * payload's to enable with `<Domain>.enable` before it subscribes to that domain's events.
+ */
 export const DOMAINS = Object.freeze(['Runtime', 'Page', 'DOM', 'Network', 'Log']);
 
+/** A CDP method / event name: `Domain.method`. SHAPE only — which methods exist is Chrome's business. */
+const METHOD_NAME = /^[A-Za-z][A-Za-z0-9]*\.[A-Za-z][A-Za-z0-9]*$/;
+
 /**
- * THE DOMAINS A PAYLOAD MAY COMMAND. Wider than the subscription set on purpose: `Input` and `Emulation` are
- * page-interaction commands a payload needs (`Input.dispatchMouseEvent`, `Input.insertText`), and they expose
- * no event stream for a listener to own.
+ * Whether a value can be a CDP method or event name.
+ *
+ * This is the ONLY validation this runtime applies to a CDP name. It is not an allowlist: a real method
+ * outside any list this client has ever known (`Fetch.enable`, `Network.getResponseBody`,
+ * `Debugger.setBreakpointByUrl`, …) is accepted, because the debugger is the authority on what it supports.
  */
-export const COMMAND_DOMAINS = Object.freeze([...DOMAINS, 'Input', 'Emulation']);
-
-/** The domains a payload may subscribe to — the ones that actually emit events worth owning. */
-export const EVENT_DOMAINS = DOMAINS;
-
-/** Whether a method is in the allowlist. Never guesses from the prefix alone. */
-export function supported(method) {
-  if (typeof method !== 'string') return false;
-  const dot = method.indexOf('.');
-  if (dot <= 0) return false;
-  const domain = method.slice(0, dot);
-  const command = method.slice(dot + 1);
-  const list = COMMANDS[domain];
-  return Array.isArray(list) && list.includes(command);
+export function isMethodName(value) {
+  return typeof value === 'string' && METHOD_NAME.test(value);
 }
 
 /** The domain a method belongs to. */
@@ -359,15 +347,15 @@ export class Engine {
   }
 
   /**
-   * Sends one allowlisted CDP command.
+   * Sends one CDP command — ANY method Chrome accepts. There is no allowlist.
    *
    * EVERY CALL IS BOUNDED. `chrome.debugger.sendCommand` can fail to answer at all while a target replaces
    * its document, and a caller that awaits forever stops every later operation on that tab. The command is
    * also TRACKED, so a detach settles it with a structured code instead of leaving it to its own timeout.
    */
   async send(tabId, method, params = {}, sessionId = null, timeoutMs = 15000) {
-    if (!supported(method)) {
-      throw new IFYError(ERRORS.unsupported_command, `"${method}" is not a command this runtime supports`);
+    if (!isMethodName(method)) {
+      throw new IFYError(ERRORS.invalid_request, `"${method}" is not a CDP method name (Domain.method)`);
     }
     const id = Number(tabId);
     if (!this.attachments.has(id)) {

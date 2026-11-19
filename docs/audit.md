@@ -65,7 +65,7 @@ extension/
 │   ├── Socket.js                   ONE authenticated WebSocket, heartbeat, bounded reconnect
 │   └── Router.js                   endpoint routing, acknowledgement, seen-ring, correlatable replies
 ├── cdp/
-│   ├── Engine.js                   chrome.debugger attach/detach/send/events + command allowlist
+│   ├── Engine.js                   chrome.debugger attach/detach/send/events (no allowlist)
 │   ├── Targets.js                  targets, frames, loader ids, execution contexts
 │   └── Domains.js                  reference-counted domain ownership per target
 ├── payload/
@@ -104,8 +104,9 @@ extension/
 1. No page-injection command ever arrives on CONTROL. The Injector is driven by manifest matching.
 2. CDP domains are enabled only for a live injection lease or an explicit payload subscription, and are
    reference-counted per target so one execution cannot disable another's domain.
-3. No raw CDP access reaches a payload. `IFY.cdp.command` validates against an allowlist, and both CDP
-   commands and CDP events require a declared `cdp` capability.
+3. `IFY.cdp` is the raw `chrome.debugger` interface: no method allowlist and no capability declaration.
+   The page never receives debugger access — only the worker does — and attach/detach ownership stays
+   per-execution and reference-counted.
 4. The local server remains the source of truth for variables, mailbox and session identity. The
    page cannot name a session: the facade's session comes from the CONTROL `start` context.
 5. Duplicate execution is prevented per document (`tabId:frameId:loaderId:url:pageId`), and stale
