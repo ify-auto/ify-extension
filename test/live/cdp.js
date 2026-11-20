@@ -94,14 +94,17 @@ export class Cdp {
 }
 
 /** Launches a real Chrome on its own throwaway profile and its own DevTools port. */
-export function launchChrome(executable, { profileDir, port, log }) {
+export function launchChrome(executable, { profileDir, port, log, backForwardCache = false }) {
   const args = [
     `--user-data-dir=${profileDir}`,
     `--remote-debugging-port=${port}`,
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-networking',
-    '--disable-features=Translate,BackForwardCache',
+    // The main suites keep bfcache off for deterministic navigation. A dedicated test opts back in: the
+    // page must be eligible for the back/forward cache, which is the case this harness needs to reproduce.
+    `--disable-features=Translate${backForwardCache ? '' : ',BackForwardCache'}`,
+    ...(backForwardCache ? ['--enable-features=BackForwardCache'] : []),
     '--disable-component-update',
     '--disable-sync',
     // Chrome 137+ retired `--load-extension`; the extension is installed over CDP instead, which needs

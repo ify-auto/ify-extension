@@ -46,6 +46,8 @@
 
   let port = null;
   let closed = false;
+  /** True while this document is in the back/forward cache: the Port is closed by Chrome and must wait. */
+  let suspended = false;
 
   /** Posts one worker message into the page. A page that is gone cannot be posted to. */
   const toPage = (message) => {
@@ -57,7 +59,7 @@
   };
 
   const connect = () => {
-    if (closed) return;
+    if (closed || suspended) return;
     try {
       port = chrome.runtime.connect({ name: PORT_NAME });
     } catch (error) {
@@ -79,9 +81,18 @@
       toPage(message);
     });
 
+    const current = port;
     port.onDisconnect.addListener(() => {
+      /**
+       * CONSUME THE DISCONNECT REASON. Chrome sets `runtime.lastError` when it closes this channel — most
+       * commonly because the page entered the back/forward cache. Reading it here is what keeps Chrome
+       * from reporting an UNCHECKED runtime error; the value itself is expected and needs no action.
+       */
+      void chrome.runtime?.lastError;
+      // A Port that was already replaced (a reconnect won the race) must not close the NEW lane.
+      if (port !== current) return;
       port = null;
-      if (closed) return;
+      if (closed || suspended) return;
       /**
        * THE WORKER WENT AWAY (a suspended worker, a reloaded extension), not the document. Reconnect
        * immediately: the document is still the same document, so the worker re-binds this Port to the same
@@ -105,7 +116,7 @@
     if (event.source !== window) return;
     const data = event.data;
     if (!data || typeof data !== 'object' || data[PAGE_MARK] !== true) return;
-    if (port === null) connect();
+    if (port === null && suspended !== true) connect();
     if (port === null) {
       toPage({
         kind: 'error',
@@ -123,8 +134,25 @@
     }
   }
 
-  function onPageHide() {
+  function onPageHide(event) {
+    /**
+     * THE BACK/FORWARD CACHE IS NOT A DEPARTURE. Chrome closes the Port and freezes this document; it will
+     * fire `pageshow` with `persisted: true` when the page is restored. Reconnecting while frozen would
+     * fight the cache and leave a Port nobody serves, so the relay waits.
+     */
+    if (event && event.persisted === true) {
+      suspended = true;
+      port = null;
+      return;
+    }
     closed = true;
+  }
+
+  /** The bfcache restored this document: re-open the Port the browser closed on the way in. */
+  function onPageShow(event) {
+    if (!event || event.persisted !== true) return;
+    suspended = false;
+    if (!closed && port === null) connect();
   }
 
   /**
@@ -143,6 +171,7 @@
     try {
       window.removeEventListener('message', onPageMessage);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
       delete window[RELAY];
     } catch {
       // A frozen window keeps the marker; the session can still be re-injected on the next document.
@@ -151,6 +180,7 @@
 
   window.addEventListener('message', onPageMessage);
   window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onPageShow);
 
   connect();
 })();

@@ -255,7 +255,23 @@ try {
   });
 
   const localPort = await freePort();
-  local = await startLocal({ scratch, port: localPort, trustedKeys, mainPort });
+  local = await startLocal({
+    scratch,
+    port: localPort,
+    trustedKeys,
+    mainPort,
+    // THE OPERATOR'S EXISTING PROFILE, NOT A SYNTHETIC ONE. Its Gmail authorization and the agency OAuth
+    // client are copied into this run's isolated database, so the mailbox check reaches Gmail instead of
+    // being refused at the profile boundary.
+    cloneProfile: 'LP Diag'
+  });
+  check(
+    local.profile?.label === 'LP Diag',
+    'the existing LP Diag profile is imported into the isolated test database',
+    JSON.stringify(local.profileSeed ?? null).slice(0, 240)
+  );
+  check(local.profileSeed?.gmail === true, 'with its Gmail authorization');
+  check(local.profileSeed?.agency === true, 'and the agency Google OAuth client');
   // The shipped extension points at 127.0.0.1:4319. This environment may already have an operator's local
   // server there; it is identified and left strictly alone, and the suite uses its own isolated port.
   const defaultPortBusy = await fetch('http://127.0.0.1:4319/api/status', { signal: AbortSignal.timeout(1200) })
@@ -281,10 +297,6 @@ try {
   check(seeded.payload?.version === '1.0.0', 'and the active version is the delivered one', String(seeded.payload?.version));
   trace('local', `${local.base} payload=${seeded.payload?.payloadId}@${seeded.payload?.version}`);
   payloadSnapshot = seeded.payload;
-
-  const created = await local.createSession({ label: 'live-A', payloadId: 'live' });
-  check(created.ok === true, 'a session exists for the socket lane', JSON.stringify(created).slice(0, 200));
-  sessionA = created.sessionId;
 
   /**
    * THE CPANEL'S OWN CHANNEL. The Extensions tab subscribes to `extension.changed` on `/api/sessions/stream`;
@@ -365,6 +377,29 @@ try {
     reported.slice(-3).join(',')
   );
   trace('identity', `${extensionA} ${socketA.connectionId}`);
+
+  // THE LIVE SESSION RUNS UNDER THE IMPORTED PROFILE, with this Chrome's extension assigned to it. The
+  // assignment is made through the production profile route (so the FK and one-extension-one-profile rules
+  // apply); the session is then created with `localProfileId`, which is what the mailbox gateway reads.
+  const assignedProfile = await local.call('PATCH', `/api/profiles/${local.profile?.id ?? ''}`, {
+    extensions: [extensionA]
+  });
+  check(
+    assignedProfile.body?.ok === true,
+    'the LP Diag profile holds this run’s extension',
+    JSON.stringify(assignedProfile.body ?? assignedProfile).slice(0, 240)
+  );
+  const created = await local.createSession({
+    label: 'live-A',
+    payloadId: 'live',
+    localProfileId: local.profile?.id ?? null
+  });
+  check(
+    created.ok === true,
+    'a session exists for the socket lane on LP Diag',
+    JSON.stringify(created).slice(0, 240)
+  );
+  sessionA = created.sessionId;
 
   // THE CPANEL'S OWN VIEW. `/api/extensions` is what the Extensions tab reads; this is the hotfix's actual
   // acceptance: a registered instance with a live socket must be ONLINE there, not merely in the gateway.
@@ -470,26 +505,43 @@ try {
 
   // ------------------------------------------------------------- [6] variables
   section(6, 'IFY.variables.get() is resolved by the local server over EVENT');
-  check(steps.variables === 'live@example.com', 'the session variable arrived in the page', String(steps.variables));
+  check(
+    steps.variables === local.profile?.gmail,
+    'the LP Diag profile variable arrived in the page',
+    String(steps.variables)
+  );
   trace('variables', `value=${String(steps.variables)}`);
 
 
-
   // --------------------------------------------------------------- [7] mailbox
-  section(7, 'IFY.mailbox.get() travels over EVENT and the refusal is structured');
+  section(7, 'IFY.mailbox.get() returns the LP Diag profile\'s real Gmail data over EVENT');
+  const profileInbox = await local.call(
+    'GET',
+    `/api/profiles/${local.profile?.id ?? ''}/gmail/messages?q=${encodeURIComponent('in:inbox')}&limit=3`
+  );
+  check(
+    profileInbox.body?.ok === true && (profileInbox.body?.messages?.length ?? 0) >= 1,
+    'the isolated LP Diag profile can read its Gmail inbox',
+    JSON.stringify({ status: profileInbox.status, ok: profileInbox.body?.ok, error: profileInbox.body?.error, messages: profileInbox.body?.messages?.length })
+  );
   const mailboxStep = steps.mailbox ?? null;
   const mailboxError = steps['mailbox.error'] ?? null;
   if (mailboxStep !== null) {
-    check(true, 'the mailbox request resolved with data', JSON.stringify(mailboxStep));
+    check(
+      Number.isInteger(mailboxStep?.count) && mailboxStep.count >= 1,
+      'the mailbox request resolved with the profile\'s Gmail data',
+      JSON.stringify(mailboxStep)
+    );
+    check(
+      mailboxStep?.hasSubject === true,
+      'and a real message subject crossed EVENT',
+      JSON.stringify(mailboxStep)
+    );
   } else if (mailboxError !== null) {
     check(
-      /^[a-z_]+$/.test(String(mailboxError)),
-      'the mailbox request reached the local server and was refused with a code',
+      false,
+      'the mailbox request resolved with the profile\'s Gmail data',
       String(mailboxError)
-    );
-    blocked(
-      'mailbox DATA delivery',
-      `no Gmail authorization exists in this environment; the request was forwarded over EVENT and refused with "${mailboxError}"`
     );
   } else {
     check(false, 'the mailbox step was recorded', 'no mailbox or mailbox.error step');

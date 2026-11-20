@@ -127,6 +127,10 @@ node test/check.js              # every module imports (catches a broken import 
 * **The page ↔ worker lane is a Port, not CDP.** The Injector injects `bridge/Relay.js` into the ISOLATED
   world with `chrome.scripting`; it holds a `chrome.runtime.connect` Port and forwards `postMessage` traffic.
   Chrome fills in `port.sender` with the **tab, frame and document id**, which is what attributes a request.
+* **A bfcached page is not a dead page.** When Chrome puts a page holding the Port into the back/forward
+  cache it closes the channel and sets `runtime.lastError`; the relay consumes that error, waits through
+  `pagehide` (`persisted: true`), and reopens the Port on `pageshow` (`persisted: true`). The live suite
+  proves the worker re-binds the same document (`test/live/bfcache.test.js`).
 * **`chrome.scripting.executeScript` awaits a returned promise** (measured in this project's own probe), so
   the verdict the Injector reads is the script's real outcome. A rejected promise resolves to `undefined`,
   which is why the facade returns a verdict object instead of throwing.

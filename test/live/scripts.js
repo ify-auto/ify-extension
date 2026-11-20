@@ -34,8 +34,8 @@ export const MAIN = `${RECORD}
   await guard('browser.url', () => IFY.browser.url());
   await guard('variables', () => IFY.variables.get('email'));
   await guard('mailbox', async () => {
-    const list = await IFY.mailbox.get({ folder: 'inbox' });
-    return { count: list.length };
+    const list = await IFY.mailbox.get({ folder: 'inbox', limit: 3 });
+    return { count: list.length, hasSubject: Boolean(list[0] && list[0].subject) };
   });
   await guard('event.send', () => IFY.event.send('live', { runs: window.__ifyLive.runs, page: location.pathname }));
   window.__ifyLive.ready = true;

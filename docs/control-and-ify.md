@@ -396,6 +396,11 @@ Injector (worker)                              page
   and the DOCUMENT id, and the facade's `token` names the exact script. A page cannot borrow another
   document's runtime by guessing ids, and a document that navigated away cannot speak at all — its Port is
   gone.
+* **A back/forward-cache restore is not a navigation.** Chrome freezes the document and closes its Port,
+  setting `runtime.lastError` on the page that owned it. The relay CONSUMES that error, treats `pagehide`
+  with `persisted: true` as a suspension, and reopens the Port on the matching `pageshow`; the worker
+  re-binds the same document id. Without that, the restored page would raise an unchecked `lastError` and
+  never speak again.
 * Chrome **awaits the promise** an injected function returns (measured in this project's probe), so the
   script's own `await`s complete before the injector reports, and its return value is kept as the result. A
   script that throws returns a verdict (`{ ok: false, code, message }`), never a silent `undefined`.

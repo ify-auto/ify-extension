@@ -14,7 +14,7 @@ report is `report.json` in the run's artifact directory.
 | Chrome profiles | 2 (profile A restarted once to test identity persistence, plus profile B for isolation) |
 | Local server | the production `createLocalServer` on an isolated ephemeral port |
 | Payload | `live@1.0.0`, then `live@1.0.1` — delivered over HTTP, Ed25519-signed, verified and committed by the production pipeline |
-| Run | 2026-11-15, ~5 minutes, three Chrome launches |
+| Run | 2026-11-20, ~2 minutes, three Chrome launches |
 
 `port 4319` was **occupied by an operator-started `ify-local` server**. The suite identified it and left it
 strictly alone: it ran on its own port and recorded *"port 4319 is OCCUPIED by another local server: left
@@ -24,14 +24,14 @@ untouched, suite uses an isolated port"*.
 
 ```
 node test/live/chrome.test.js
-  PASS 148   FAIL 0   BLOCKED 2   (150 checks)
+  PASS 155   FAIL 0   BLOCKED 1   (156 checks)
 ```
 
 | | |
 |---|---|
-| **PASS** | 148 checks: identity, socket, payload, CONTROL, injection, IFY, the debugger lifecycle, CDP, events, contention, navigation, stop, restart, two profiles |
+| **PASS** | 155 checks: identity, socket, payload, CONTROL, injection, IFY, real mailbox data, the debugger lifecycle, CDP, events, contention, navigation, stop, restart, two profiles |
 | **FAIL** | 0 |
-| **BLOCKED** | 2, both environmental: mailbox **data** (no Gmail authorization in this workspace) and one **CDP-contention** check (Chrome 157 allowed a second debugger client, so no attach failure could be produced — the payload ran regardless, which is the property under test) |
+| **BLOCKED** | 1: the **CDP-contention** check (Chrome 157 allowed a second debugger client, so no attach failure could be produced — the payload ran regardless, which is the property under test) |
 
 ### 2.1 A payload runs with the debugger DETACHED
 
@@ -50,6 +50,23 @@ Section `[7b]` reads the instance's own status snapshot **after** the payload ha
 `attached: []` — no target was ever attached for that payload — while `bridges` shows the lane it really
 used and `executions: 2` shows its runs are alive. The evidence is the instance's own report, not an
 inference.
+
+### 2.1.1 Mailbox delivery from the existing LP Diag profile
+
+The mailbox check is not synthetic. `test/live/local.js` imports the operator's existing **LP Diag** local
+profile into the run's isolated database — from `local/data`, opened **read-only** — including its address,
+declared values, sealed Gmail authorization, the agency OAuth client, and `config/gmail.key`. Once Chrome
+registers, the run's extension is assigned through the production `PATCH /api/profiles/:id` route and the
+`live-A` session is created with `localProfileId`, so the gateway reads that profile's own mailbox.
+
+| Check | Measured |
+|---|---|
+| the profile's Gmail route in the isolated server | `200`, **3 messages** |
+| the payload's `IFY.mailbox.get({ folder: 'inbox', limit: 3 })` | `{ count: 3, hasSubject: true }` |
+| the page adapter | accepts the worker's **array** answer; an `{ emails }`-only adapter silently turned every real read into `[]` (fixed in `runtime/Facade.js`, pinned by `unit/facade`) |
+| `[7b]` after the mailbox read | `attached: []` — no debugger was held for it |
+
+A missing profile, key or authorization is now a **FAIL**, never a `BLOCKED` mailbox check.
 
 ### 2.2 The debugger follows the work, not the document
 
@@ -167,3 +184,16 @@ leaving the replacement online**, two identities independent, reconnection with 
 registered is never online".
 
 status payloads never carry values (a unit test asserts that).
+
+## 7. Back/forward-cache Port (hotfix, verified 2026-11-20)
+
+`node test/live/bfcache.test.js` — **PASS 12, FAIL 0, BLOCKED 0**.
+
+A real page holds a real `chrome.runtime.Port`; it is navigated away and returned with the page's own
+`history.back()` (no page debugger is attached, so bfcache stays eligible). Chrome restores it from the
+back/forward cache (`marker: "kept"`, `pageshow` `persisted: true`) and the worker bridge records a NEW Port
+for the SAME document id (`BRG-…-2`), with exactly one bridge for the tab.
+
+Before the fix the same run failed at the last step: the bridge was gone after the restore because
+`pagehide` was treated as final and the disconnect's `runtime.lastError` was never consumed. The relay now
+consumes that error, waits while suspended, and reconnects on the matching `pageshow`.

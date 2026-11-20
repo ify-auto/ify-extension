@@ -6,8 +6,9 @@ Chrome is mocked here, and a missing Chrome is a FAILED suite — never a silent
 
 ```bash
 node test/live/preflight.js     # the server side only: signed payload, session, CONTROL context
+node test/live/bfcache.test.js  # one Chrome: a Port survives a back/forward-cache restore
 node test/live/chrome.test.js   # the whole thing, in two real Chrome profiles
-node test/run-all.js live       # both, in order
+node test/run-all.js live       # all three, in order
 ```
 
 Each run writes `report.json`, `transcript.log`, `local-server.log` and one `chrome-N.log` per browser into a
@@ -43,12 +44,27 @@ that is reported, and nothing on that server is modified.)
 * Synthetic input is only delivered to a **focused, active** tab: the payload calls `Page.bringToFront`
   before `Input.dispatchMouseEvent`, which is what a real payload would have to do too.
 * Tabs accumulate memory. The suite closes the tabs it no longer needs, as an operator would.
+* The bfcache suite never attaches a page debugger during the away/back cycle: DevTools can make a page
+  ineligible. It installs its probe and calls `history.back()` through the extension worker instead.
+
+## The mailbox section uses the operator's LP Diag profile
+
+`IFY.mailbox.get()` is exercised against a real Gmail account, not a fixture. Before the local server starts,
+the suite imports the existing **LP Diag** local profile from `local/data` into the run's scratch database:
+its label/address, declared values, sealed Gmail authorization, the agency OAuth client, and
+`config/gmail.key`. The source database is opened `readOnly` and nothing in the real data directory is
+written. Once Chrome registers, the run's extension is assigned to that profile and the `live-A` session is
+created with `localProfileId`, so the gateway reads the profile's own mailbox.
+
+The suite asserts both the profile's Gmail route **and** the payload's `IFY.mailbox.get()` step return at
+least one real message (the subject itself never reaches a log — only a boolean). A missing profile, key or
+authorization is a **FAIL**, not `BLOCKED`.
 
 ## Interpreting the result
 
 Every line is `PASS`, `FAIL` or `BLOCKED`:
 
 * **FAIL** is a measured product or contract failure, with the evidence inline (and in `report.json`).
-* **BLOCKED** means the check could not be exercised in this environment for a stated reason (no Gmail
-  authorization; Chrome 157 does not refuse `chrome.debugger.attach` while a DevTools session is held, so the
-  scripting-fallback path could not be produced). A BLOCKED check is never counted as a pass.
+* **BLOCKED** means the check could not be exercised in this environment for a stated reason (Chrome 157
+  does not refuse `chrome.debugger.attach` while a DevTools session is held, so the scripting-fallback path
+  could not be produced). A BLOCKED check is never counted as a pass.

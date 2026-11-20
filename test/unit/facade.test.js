@@ -175,8 +175,14 @@ check(
 const mailbox = third.window.IFY.mailbox.get({ folder: 'inbox' });
 check(third.posted[1].use === 'mailbox.get', 'mailbox.get() travels as a mailbox request');
 check(third.posted[1].payload.filter === 'in:inbox', 'and the folder became a Gmail scope');
-third.deliver({ kind: 'answer', id: third.posted[1].id, result: { ok: true, data: { emails: [{ id: 'm1' }] } } });
-check((await mailbox)[0].id === 'm1', 'the messages resolve from the answer');
+third.deliver({ kind: 'answer', id: third.posted[1].id, result: { ok: true, data: [{ id: 'm1' }] } });
+check((await mailbox)[0].id === 'm1', 'the messages resolve from the array the worker returns');
+
+// The worker's own IFY.mailbox.get() returns an array; an { emails } answer is the legacy/direct shape.
+const legacyMailbox = third.window.IFY.mailbox.get({ folder: 'inbox' });
+check(third.posted[2].use === 'mailbox.get', 'a second mailbox.get() travels as a mailbox request');
+third.deliver({ kind: 'answer', id: third.posted[2].id, result: { ok: true, data: { emails: [{ id: 'm2' }] } } });
+check((await legacyMailbox)[0].id === 'm2', 'and an { emails } answer still resolves');
 
 section(5, 'CDP calls are requests, and an event is delivered back');
 const fourth = page();

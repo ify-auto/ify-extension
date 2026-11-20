@@ -173,6 +173,12 @@ export class Bridge {
       }
     });
     port.onDisconnect?.addListener(() => {
+      /**
+       * CONSUME the disconnect reason. Chrome sets `runtime.lastError` when a page holding this Port is put
+       * into the back/forward cache (and on a worker suspension); an unread error is reported by Chrome as
+       * an unchecked runtime error. The relay on the page reconnects after a bfcache restore.
+       */
+      void this.chrome?.runtime?.lastError;
       // A closed Port is a document that is gone, or a worker that went away (the relay reconnects either
       // way). The session is forgotten only when THIS Port is still the live one — a reconnected document
       // must not be forgotten by the Port it replaced.

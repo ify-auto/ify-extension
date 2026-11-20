@@ -26,9 +26,15 @@ const check = (condition, label, detail = '') => {
 };
 const section = (n, title) => console.log(`\n[${n}] ${title}`);
 
-const state = { debuggerCalls: [], injected: [], posted: [] };
+const state = { debuggerCalls: [], injected: [], posted: [], lastErrorReads: 0 };
 
 globalThis.chrome = {
+  runtime: {
+    get lastError() {
+      state.lastErrorReads += 1;
+      return { message: 'The page keeping the extension port is moved into back/forward cache, so the message channel is closed.' };
+    }
+  },
   debugger: {
     attach: async ({ tabId }) => {
       state.debuggerCalls.push({ method: 'attach', tabId });
@@ -110,6 +116,10 @@ check(seen.length === 2 && seen[1].message.id === 'REQ-2', 'and the new Port is 
 section(5, 'a closed document refuses a late reconnect');
 const closing = bridge.bind(port());
 bridge.close(closing);
+check(
+  state.lastErrorReads > 0,
+  'the disconnect handler CONSUMED runtime.lastError (the bfcache case is not unchecked)'
+);
 check(bridge.session({ tabId: 9, frameId: 0, documentId: 'DOC-1' }) === null, 'the lane is gone');
 check(
   state.posted.some((entry) => entry.message.kind === KINDS.close),

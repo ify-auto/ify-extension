@@ -432,6 +432,15 @@ function bootstrap(config) {
         limit: Number.isInteger(input.limit) ? input.limit : null,
         pageToken: typeof input.pageToken === 'string' ? input.pageToken : null
       }).then(function (answer) {
+        /*
+         * THE TWO SHAPES THAT MEET HERE.
+         *
+         * The worker's IFY.mailbox.get() resolves the message ARRAY, and the page bridge delivers it as
+         * `data: [...]` — so the array is the canonical answer this adapter must return. An `{ emails }`
+         * object is still accepted for a direct/legacy answer; looking ONLY for `emails` silently turned
+         * every real mailbox read into `[]`, which is what the real-Chrome suite caught.
+         */
+        if (Array.isArray(answer)) return answer;
         return Array.isArray(answer && answer.emails) ? answer.emails : [];
       });
     }
