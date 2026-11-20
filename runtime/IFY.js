@@ -20,7 +20,7 @@
  */
 
 import { IFYError } from '../core/Errors.js';
-import { ERRORS, USES } from '../core/Protocol.js';
+import { ERRORS, USES, notify as notification } from '../core/Protocol.js';
 import { DOMAINS, domainOf, isMethodName } from '../cdp/Engine.js';
 import { isPlain, isText } from '../core/Errors.js';
 
@@ -269,6 +269,41 @@ export class IFY {
           throw new IFYError(ERRORS.unauthorized, `this session did not agree to "${type}"`);
         }
         const name = isText(input.name) ? input.name.trim() : runtime.name(type);
+
+        /**
+         * PROGRESS IS A NOTIFICATION, NOT AN EVENT RECORD.
+         *
+         * The local server owns progress: it associates the event with the session the execution belongs
+         * to and publishes it to the Sessions page. It must NOT reach the main server, so it travels on the
+         * existing `event/notify` action — the one-way delivery contract — instead of `event.send`'s
+         * request/answer path, which records an application event upstream.
+         *
+         * Nothing here interprets a status or a sound: the payload's object is forwarded as it is, together
+         * with the execution context the server resolves the session by. The send result is the transport's
+         * own answer (connected or not); the server's delivery acknowledgement arrives as `event/result`
+         * and needs no one to wait for it.
+         */
+        if (type === 'progress') {
+          const context_ = runtime.server();
+          const sent = runtime.dispatcher.send(
+            notification(type, {
+              name,
+              sessionId: context_.sessionId ?? null,
+              executionId: context_.executionId ?? null,
+              url: context_.url ?? null,
+              pageId: context_.pageId ?? null,
+              data: input.data === undefined ? {} : input.data
+            })
+          );
+          if (sent?.ok !== true) {
+            throw new IFYError(
+              sent?.error ?? ERRORS.not_connected,
+              sent?.message ?? 'the local server did not receive the progress event'
+            );
+          }
+          return { ok: true, type, notified: true };
+        }
+
         const answer = await runtime.request('event.send', {
           name,
           type,

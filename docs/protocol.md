@@ -89,6 +89,13 @@ keys, so it reports `hashed: true` and `signature: true` — integrity, not a cl
 | `request` | `{ use, input, context }` | a correlated `result` on the same endpoint |
 | `query` (server → extension) | `{}` | the extension's full non-secret status snapshot |
 
+A `notify` is one-way, but it is still acknowledged: the server answers `event/result` with `replyTo` set to
+the notification id. Most types are relayed to the main server. **`progress` is the exception**:
+`IFY.event.send('progress', { … })` sends a notification whose `type` is `progress` (an `EVNT-…` name, the
+session/execution/url/pageId context, and the payload's object under `data`), and the LOCAL server terminates
+it — association, storage and the Sessions-page update all happen there. It is never forwarded, and no
+main-server event record is created.
+
 `context` is `{ extensionId, sessionId, executionId, payloadId, payloadVersion, pageId, tabId, frameId,
 documentId, url, script }`, composed by the extension from its OWN execution record — never from anything
 the page wrote except the correlation id.

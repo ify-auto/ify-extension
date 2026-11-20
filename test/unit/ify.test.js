@@ -32,7 +32,7 @@ const manifest = new Manifest({
   engine: '1.0.0',
   schema: {
     variables: { account: { email: { type: 'string', required: true } } },
-    events: [{ type: 'health' }, { type: 'booking', name: 'EVNT(-[0-9A-Z]{4}){2}' }],
+    events: [{ type: 'health' }, { type: 'booking', name: 'EVNT(-[0-9A-Z]{4}){2}' }, { type: 'progress' }],
     capabilities: ['cdp']
   },
   pages: [{ id: 'BLS-MAR', match: ['blsinternal'], script: ['diagnose'] }]
@@ -49,11 +49,18 @@ const plainManifest = new Manifest({
 function fakeDispatcher(answers = {}) {
   return {
     calls: [],
+    notifications: [],
     rejected: [],
+    sendResult: { ok: true },
     async request(use, input, context, options) {
       this.calls.push({ use, input, context, options });
       const answer = answers[use];
       return typeof answer === 'function' ? answer(input, context) : answer ?? { ok: true };
+    },
+    /** The one-way EVENT lane (`notify`), used by progress. */
+    send(message) {
+      this.notifications.push(message);
+      return this.sendResult;
     },
     reject(executionId, reason) {
       this.rejected.push({ executionId, reason });
@@ -133,7 +140,7 @@ function build({ usePlain = false, answers = { 'variables.get': { ok: true, valu
   const session = new Session({
     sessionId: 'SESSION-1',
     executionId: 'EXEC-AAAA-BBBB-CCCC',
-    agreement: ['health', 'booking']
+    agreement: ['health', 'booking', 'progress']
   });
   const execution = new Execution({
     id: 'RUN-INTERNAL-1',
@@ -228,6 +235,44 @@ try {
   agreement = error;
 }
 check(agreement !== null, 'a type the runtime cannot name is refused');
+
+section(5.5, 'progress travels on event/notify, never as an upstream event request');
+
+const progressRun = build();
+progressRun.dispatcher.calls.length = 0;
+const progressResult = await progressRun.runtime.event.send('progress', {
+  status: 'Processing',
+  audio: 'notification',
+  message: 'Checking applicant information',
+  current: 3,
+  total: 7
+});
+check(progressRun.dispatcher.calls.length === 0, 'no event.request was made');
+check(progressResult?.ok === true && progressResult?.notified === true, 'the payload gets a local notification result');
+const note = progressRun.dispatcher.notifications[0] ?? null;
+check(note?.endpoint === 'event' && note?.action === 'notify', 'one event/notify was sent');
+check(note?.data?.type === 'progress', 'with the payload type');
+check(note?.data?.sessionId === 'SESSION-1' && note?.data?.executionId === 'EXEC-AAAA-BBBB-CCCC', 'with the session and run the server resolves by');
+check(note?.data?.pageId === 'BLS-MAR' && note?.data?.url === 'https://morris.blsinternational.com/', 'and the page context');
+check(/^EVNT-/.test(note?.data?.name ?? ''), 'and a name that satisfies the declaration');
+check(
+  note?.data?.data?.status === 'Processing' &&
+    note?.data?.data?.audio === 'notification' &&
+    note?.data?.data?.message === 'Checking applicant information' &&
+    note?.data?.data?.current === 3 &&
+    note?.data?.data?.total === 7,
+  'and the progress object is forwarded unchanged',
+  JSON.stringify(note?.data?.data ?? null)
+);
+
+progressRun.dispatcher.sendResult = { ok: false, error: 'not_connected', message: 'the socket is closed' };
+let offline = null;
+try {
+  await progressRun.runtime.event.send('progress', { status: 'x' });
+} catch (error) {
+  offline = error;
+}
+check(offline?.code === 'not_connected', 'an offline notification rejects with the transport code');
 
 
 
