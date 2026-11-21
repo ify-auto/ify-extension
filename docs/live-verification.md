@@ -1,5 +1,8 @@
 # Live verification — `/extension/` in real Chrome
 
+> **Historical note:** the legacy `/browser/` suite referenced below was deleted with `/browser/`.
+> The current `/extension/` suites are under [`../test/`](../test/).
+
 This document records what was **executed**, not what was intended. Every number below comes from a run in
 this workspace; the suite that produced it is [`../test/live/`](../test/live/), and its machine-readable
 report is `report.json` in the run's artifact directory.

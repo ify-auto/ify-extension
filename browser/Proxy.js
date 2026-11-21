@@ -1,5 +1,5 @@
 /**
- * PROXY — apply, read back, clear. APPLICATION ONLY, exactly like `/browser/`.
+ * PROXY — apply, read back, clear. APPLICATION ONLY, with the same semantics as the legacy bridge.
  *
  * A proxy in Chrome is a PROFILE setting, not a tab setting: applying one changes every tab in this Chrome
  * profile. That is why the capability is declared by the manifest and why this class never tests a proxy —

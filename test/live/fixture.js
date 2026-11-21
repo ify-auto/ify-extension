@@ -1,10 +1,10 @@
 /**
  * THE FIXTURES — a deterministic target site, and the main-server stand-in that serves one SIGNED payload.
  *
- * The main server is the ONLY stand-in in the live suite, exactly as it is in the existing
- * `local/test/integration/chrome.test.js`: the local server fetches, verifies and commits the payload for
- * real (SHA-256 per script, Ed25519 over the delivered hashes), and records the events it receives so the
- * suite can prove an application event actually left the browser.
+ * The main server is the ONLY stand-in in the live suite, exactly as it was in the old local Chrome
+ * harness: the local server fetches, verifies and commits the payload for real (SHA-256 per script,
+ * Ed25519 over the delivered hashes), and records the events it receives so the suite can prove an
+ * application event actually left the browser.
  */
 
 import { createServer as createHttpServer } from 'node:http';

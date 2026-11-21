@@ -13,8 +13,8 @@ The local server still manages the system — sessions, variables, mailbox, payl
 but it no longer commands individual page injections. `CONTROL`, `PAYLOAD` and `EVENT` are the only three
 logical endpoints, and they share **one** authenticated WebSocket per instance.
 
-`/browser/` is untouched and keeps working exactly as it did. This directory is a second implementation
-with different responsibilities, not a rename of the first.
+This directory is the project's Chrome runtime. The old `/browser/` bridge was retired and is no longer
+part of the repository.
 
 ## Load it
 

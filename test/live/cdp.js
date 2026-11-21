@@ -2,7 +2,7 @@
  * A SMALL DEVTOOLS-PROTOCOL CLIENT, and the Chrome launcher.
  *
  * This is the test harness's own connection to Chrome — the same mechanism the existing
- * `local/test/integration/chrome.test.js` uses to install an unpacked extension and read a page. It is
+ * the old local Chrome harness used to install an unpacked extension and read a page. It is
  * NOT the extension's `chrome.debugger`: the extension attaches to a tab itself, and the two are separate
  * debugger clients by design.
  */

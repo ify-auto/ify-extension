@@ -5,7 +5,7 @@
  * extension only ever STORES what it was issued. A locally invented id is one the server refuses to
  * attach a session to, so nothing here mints one.
  *
- * Storage keys are the same keys `/browser/` uses (`extensionId`, `extensionLabel`, `serverUrl`) so an
+ * Storage keys are the same keys the legacy bridge used (`extensionId`, `extensionLabel`, `serverUrl`) so an
  * operator moving between the two builds finds the same identity, and a fresh profile starts empty.
  */
 

@@ -1,7 +1,11 @@
 # Phase 1 — Architecture audit and contracts
 
+> **Historical note:** `/browser/` has since been removed from the repository. The comparisons below
+> describe the state when `/extension/` was introduced; every `/browser/` reference in this document is
+> historical, not a current path.
+
 This document records what was inspected, which contracts must be preserved, and what the new
-`/extension/` runtime implements. Nothing here changes `/browser/` or `/server/`.
+`/extension/` runtime implements. Nothing here changes `/server/`.
 
 ## 1. What exists today (measured, not assumed)
 

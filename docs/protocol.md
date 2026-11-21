@@ -132,7 +132,8 @@ A state is a fact about the instance, not an application event. Application even
 | `GET /api/extension/runtime` | `?extension=EXT-…` | the live sockets, or one instance's status history |
 
 The existing HTTP+SSE routes (`/api/extension/stream`, `/ack`, `/result`, `/event`, `/data`, `/mail`,
-`/proxy/rotate`, `/navigation`, `/sessions`) are unchanged and keep serving `/browser/`.
+`/proxy/rotate`, `/navigation`, `/sessions`) are retained for compatibility; the `/extension/` runtime
+does not use them.
 
 ## Error codes (stable, lowercase)
 

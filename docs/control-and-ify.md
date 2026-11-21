@@ -334,7 +334,7 @@ Presence and payload state are **different facts**. A registration that merely e
 | socket accepted (`hello` answered) | `true` | `socket` | `{ state: "connected", transport: "socket" }` |
 | payload synchronized | `true` | `socket` | `{ state: "synchronized", payloadId, version, ready: true, transport: "socket" }` |
 | socket closed / replaced / server shutdown | `false` | `null` | `null` |
-| `/browser/` SSE stream attached | `true` | `stream` | `null` |
+| legacy SSE stream attached | `true` | `stream` | `null` |
 
 `GET /api/extensions` returns one record per instance:
 
