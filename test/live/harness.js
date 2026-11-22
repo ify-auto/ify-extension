@@ -76,6 +76,23 @@ export function chromeVersion(executable) {
   }
 }
 
+/**
+ * WHICH BROWSER an executable is: `google-chrome`, `chromium` or `unknown`.
+ *
+ * Chrome and Chromium answer the DevTools endpoint with the SAME `Chrome/<version>` product string, so the
+ * executable PATH is the only honest evidence. A suite that must verify GOOGLE CHROME reports this value and
+ * never counts a Chromium-only environment as real-Chrome verification.
+ */
+export function chromeBrand(executable) {
+  const path = String(executable ?? '').trim().toLowerCase().replace(/\\/g, '/');
+  if (!path) return 'unknown';
+  if (path.includes('/google/chrome/') || path.includes('/google chrome.app/')) return 'google-chrome';
+  if (path.includes('/google-chrome')) return 'google-chrome';
+  if (path.includes('chromium')) return 'chromium';
+  if (path.endsWith('/chrome') || path.endsWith('/chrome.exe')) return 'chrome';
+  return 'unknown';
+}
+
 /** An artifacts directory for this run: traces, logs, screenshots. */
 export function createArtifacts(label = 'live') {
   const root = mkdtempSync(join(tmpdir(), `ify-live-${label}-`));

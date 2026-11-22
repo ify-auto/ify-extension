@@ -220,7 +220,7 @@ try {
     engine: '1.0.0',
     schema: {
       variables: { account: { email: { type: 'string', required: true } } },
-      events: [{ type: 'live' }, { type: 'denied' }],
+      events: [{ type: 'live', delivery: 'server' }, { type: 'denied', delivery: 'server' }],
       capabilities: ['cdp']
     },
     pages: [

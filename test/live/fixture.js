@@ -101,6 +101,15 @@ export function createFixtureSite() {
     if (p === '/site/slow') {
       return setTimeout(() => send(200, pageHtml({ title: 'slow', heading: 'slow' })), 600);
     }
+    // THE EVENT-CONTRACT PAGES. The diagnostic payload's own `match` is the BLS host; a deterministic
+    // offline run serves a url that CONTAINS that host (the documented substring rule), plus the page an
+    // event probe script runs on. Both are ordinary fixture documents.
+    if (p.startsWith('/blsinternational.com')) {
+      return send(200, pageHtml({ title: 'BLS diagnostic', heading: 'diagnostic' }));
+    }
+    if (p === '/ify-event-probe') {
+      return send(200, pageHtml({ title: 'event probe', heading: 'event probe' }));
+    }
     if (p === '/asset') return send(200, '{"ok":true}', 'application/json');
     return send(404, 'not found', 'text/plain; charset=utf-8');
   });

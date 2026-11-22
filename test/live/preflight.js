@@ -53,7 +53,7 @@ try {
     engine: '1.0.0',
     schema: {
       variables: { account: { email: { type: 'string', required: true } } },
-      events: [{ type: 'live' }]
+      events: [{ type: 'live', delivery: 'server' }]
     },
     pages: [{ id: 'LIVE', target: fixtureUrl, match: [`127.0.0.1:${fixturePort}`], script: ['main'] }]
   };

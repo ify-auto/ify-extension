@@ -7,9 +7,14 @@ Chrome is mocked here, and a missing Chrome is a FAILED suite — never a silent
 ```bash
 node test/live/preflight.js     # the server side only: signed payload, session, CONTROL context
 node test/live/bfcache.test.js  # one Chrome: a Port survives a back/forward-cache restore
+node test/live/events.test.js   # the 3.1.0 diagnostic payload + every delivery mode, in real Chrome
 node test/live/chrome.test.js   # the whole thing, in two real Chrome profiles
-node test/run-all.js live       # all three, in order
+node test/run-all.js live       # all four, in order
 ```
+
+`live/events.test.js` reports the executable PATH, its brand (`google-chrome` vs `chromium`) and its build.
+A Chromium-only environment is never counted as Google-Chrome verification, and a machine with no Chrome at
+all exits `2` with `BLOCKED` instead of reporting a pass.
 
 Each run writes `report.json`, `transcript.log`, `local-server.log` and one `chrome-N.log` per browser into a
 fresh directory under the OS temp directory (`ify-live-chrome-*`), and prints that path. Credentials are

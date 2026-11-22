@@ -31,6 +31,7 @@ export const SUITES = Object.freeze([
   // REAL CHROME. These launch browsers, so they are their own group and never part of the default run.
   { name: 'live/preflight', file: 'live/preflight.js', group: 'live' },
   { name: 'live/bfcache', file: 'live/bfcache.test.js', group: 'live' },
+  { name: 'live/events', file: 'live/events.test.js', group: 'live' },
   { name: 'live/chrome', file: 'live/chrome.test.js', group: 'live' }
 ]);
 
