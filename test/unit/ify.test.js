@@ -103,6 +103,7 @@ function fakeEngine() {
     },
     async send(tabId, method, params) {
       this.sent.push({ tabId, method, params });
+      if (method === 'Runtime.evaluate') return { result: { objectId: 'FILE-INPUT-1' } };
       return {};
     }
   };
@@ -403,6 +404,49 @@ detached.dispatcher.calls.length = 0;
 const stillWorks = await detached.runtime.variables.get('schema.variables.account.email');
 check(stillWorks === 'user@example.com', 'a normal request still works after a CDP detach');
 check(detached.runtime.disposed === false, 'and the execution was not disposed');
+
+section(14, 'a file variable is delivered to a real <input type="file"> through CDP');
+const fileUpload = build();
+const uploadedFile = await fileUpload.runtime.dom.upload('input[type=file]', {
+  kind: 'file',
+  name: 'passport.jpg',
+  mime: 'image/jpeg',
+  fileType: 'image',
+  size: 12,
+  stored: 'abc.jpg',
+  path: 'E:\\data\\media\\files\\PROFILE-A\\abc.jpg'
+});
+check(uploadedFile.ok === true && uploadedFile.uploaded === true, 'dom.upload() reports the upload', JSON.stringify(uploadedFile));
+check(uploadedFile.name === 'passport.jpg' && uploadedFile.size === 12, 'and returns the file it placed');
+check(
+  fileUpload.engine.sent.some((command) => command.method === 'Runtime.evaluate'),
+  'the page input was found through Runtime.evaluate'
+);
+const fileCommand = fileUpload.engine.sent.find((command) => command.method === 'DOM.setFileInputFiles');
+check(fileCommand?.params?.objectId === 'FILE-INPUT-1', 'the file input is addressed by its remote object');
+check(fileCommand?.params?.files?.[0] === 'E:\\data\\media\\files\\PROFILE-A\\abc.jpg', 'and Chrome receives the real stored path');
+check(
+  fileUpload.engine.sent.some((command) => command.method === 'Runtime.releaseObject'),
+  'the remote object is released'
+);
+
+const fillFile = build();
+await fillFile.runtime.dom.fill('input[type=file]', {
+  kind: 'file',
+  name: 'scan.pdf',
+  size: 3,
+  path: 'E:\\data\\media\\files\\PROFILE-A\\scan.pdf'
+});
+check(
+  fillFile.engine.sent.some((command) => command.method === 'DOM.setFileInputFiles'),
+  'dom.fill() recognises a file reference and uploads it instead of stringifying it'
+);
+
+const notAFile = await build().runtime.dom.upload('input[type=file]', { kind: 'file', name: 'x' }).then(
+  () => null,
+  (error) => error
+);
+check(notAFile?.code === 'invalid_request', 'a path-less reference is refused as invalid_request');
 
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exitCode = fail === 0 ? 0 : 1;

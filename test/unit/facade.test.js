@@ -237,6 +237,25 @@ check((await fifth.window.IFY.dom.wait('#title', 2000)).appeared === true, 'dom.
 check((await fifth.window.IFY.browser.url()).includes('/visa'), 'browser.url() read the document url');
 check(fifth.posted.length === 0, 'NOT ONE message was posted: the DOM is not routed through the runtime');
 
+section(6.5, 'a file value is a worker request; only ordinary values stay in the page');
+const filePage = page();
+vm.runInContext(Facade.source(config), filePage.sandbox);
+const fileRef = {
+  kind: 'file',
+  name: 'passport.jpg',
+  size: 10,
+  path: 'E:\\data\\media\\files\\PROFILE-A\\passport.jpg'
+};
+const uploaded = filePage.window.IFY.dom.upload('input[type=file]', fileRef);
+check(filePage.posted[0]?.use === 'dom.upload', 'dom.upload() is a worker request');
+check(filePage.posted[0]?.payload?.file?.path === fileRef.path, 'carrying the resolved stored path');
+filePage.deliver({ kind: 'answer', id: filePage.posted[0].id, result: { ok: true, data: { ok: true, uploaded: true } } });
+check((await uploaded).uploaded === true, 'and its answer resolves the upload');
+const filledFile = filePage.window.IFY.dom.fill('input[type=file]', fileRef);
+check(filePage.posted[1]?.use === 'dom.upload', 'dom.fill() with a file reference is an upload, not a text fill');
+filePage.deliver({ kind: 'answer', id: filePage.posted[1].id, result: { ok: true, data: { ok: true, uploaded: true } } });
+await filledFile;
+
 section(7, 'without a bridge the facade refuses instead of pretending');
 const sixth = page({ bridge: false });
 vm.runInContext(Facade.source({ ...config, bridge: false }), sixth.sandbox);

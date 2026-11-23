@@ -6,8 +6,10 @@ payload's scripts in the page's own world with `chrome.scripting`, and exposes t
 them.
 
 **The debugger is optional.** A payload executes, reads the DOM, and calls `IFY.variables`, `IFY.mailbox`,
-`IFY.event` and `IFY.dom` with `chrome.debugger` **detached**. `IFY.cdp` is the only thing that attaches it,
-on the first CDP operation, and it lets go when the payload is done with CDP.
+`IFY.event` and ordinary `IFY.dom` operations with `chrome.debugger` **detached**. `IFY.cdp` is the only
+thing that attaches it, on the first CDP operation, and it lets go when the payload is done with CDP.
+The ONE DOM exception is a file upload (`IFY.dom.upload`, or `IFY.dom.fill` given a file reference),
+which uses CDP's file-input command because a page cannot put a real file into an input by itself.
 
 The local server still manages the system — sessions, variables, mailbox, payload verification, accounts —
 but it no longer commands individual page injections. `CONTROL`, `PAYLOAD` and `EVENT` are the only three
@@ -89,6 +91,7 @@ const old   = await IFY.mail.get('from:appointments@example.com');
 await IFY.event.send('booking.started', { page: location.href });
 
 await IFY.dom.fill('#email', await IFY.variables.get('email'));   // in the page, no debugger
+await IFY.dom.upload('input[type=file]', await IFY.variables.get('photo')); // CDP: real file input
 await IFY.dom.click('#submit');
 await IFY.browser.navigate('https://example.com/next');           // CDP, one consumer per call
 
@@ -135,7 +138,9 @@ node test/check.js              # every module imports (catches a broken import 
   the verdict the Injector reads is the script's real outcome. A rejected promise resolves to `undefined`,
   which is why the facade returns a verdict object instead of throwing.
 * **A DOM operation is not a privilege.** `IFY.dom.*` and `IFY.browser.url()` run in the page, with
-  `document`, and send no message at all.
+  `document`, and send no message at all. The ONE exception is a **file upload**: `IFY.dom.upload` (and
+  `IFY.dom.fill` given a file reference) must set a real input's files, so the worker uses CDP
+  `DOM.setFileInputFiles`; it stays inside the worker and never asks the local server for anything.
 * **`chrome.debugger` is exclusive.** When DevTools (or another extension) owns a tab, `attach` can fail —
   and a payload no longer cares: it runs anyway, and only `IFY.cdp` reports `cdp_attach_failed`. On the
   Chrome 157 build measured here, a second client was accepted, which the live suite reports as BLOCKED

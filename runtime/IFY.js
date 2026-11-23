@@ -38,6 +38,7 @@ const ALLOWED_USES = new Set([
   'dom.text',
   'dom.click',
   'dom.fill',
+  'dom.upload',
   'dom.wait',
   'browser.url',
   'browser.open',
@@ -49,6 +50,14 @@ const ALLOWED_USES = new Set([
 
 /** The domains this runtime can ENABLE for an owner. Everything else is the payload's to enable. */
 const ENABLEABLE = new Set(DOMAINS);
+
+/**
+ * A FILE VARIABLE, as the local server resolves it: the reference plus the absolute path of the
+ * stored bytes. The payload never sees a filename pretending to be a file.
+ */
+function isFileReference(value) {
+  return isPlain(value) && value.kind === 'file' && isText(value.path);
+}
 
 export class IFY {
   /**
@@ -187,6 +196,8 @@ export class IFY {
         return this.dom.click(payload.selector);
       case 'dom.fill':
         return this.dom.fill(payload.selector, payload.value);
+      case 'dom.upload':
+        return this.dom.upload(payload.selector, payload.file);
       case 'dom.wait':
         return this.dom.wait(payload.selector, payload.timeoutMs);
       case 'browser.url':
@@ -487,10 +498,75 @@ export class IFY {
       query: (selector) => runtime.page.query(runtime.execution, guard(selector)),
       text: (selector) => runtime.page.text(runtime.execution, guard(selector)),
       click: (selector) => runtime.page.click(runtime.execution, guard(selector)),
-      fill: (selector, value) => runtime.page.fill(runtime.execution, guard(selector), value ?? ''),
+      fill: (selector, value) =>
+        isFileReference(value)
+          ? runtime.uploadFile(guard(selector), value)
+          : runtime.page.fill(runtime.execution, guard(selector), value ?? ''),
+      /**
+       * Put a file variable into a real `<input type="file">`.
+       *
+       * `value` is what `IFY.variables.get('…')` returned: a reference with the resolved local path.
+       * A browser will not let page script assign that path to an input, so the worker uses CDP
+       * `DOM.setFileInputFiles` — the same upload interaction a person's file picker performs.
+       */
+      upload: (selector, file) => runtime.uploadFile(guard(selector), file),
       wait: (selector, timeoutMs) =>
         runtime.page.wait(runtime.execution, guard(selector), Number.isFinite(timeoutMs) ? timeoutMs : 15000)
     });
+  }
+
+  /**
+   * Upload one stored file into the page's own file input.
+   *
+   * `Runtime.evaluate` finds the input and returns a REMOTE OBJECT id (never a copied path string);
+   * `DOM.setFileInputFiles` then hands Chrome the resolved local path. That is the browser's real
+   * file-selection operation, so an application that reads `input.files` (rather than a text value)
+   * receives the file. The object is released immediately, and the reference is checked before any
+   * CDP command so a path-less object is refused as a request mistake.
+   */
+  async uploadFile(selector, file) {
+    this.assert();
+    if (!isFileReference(file)) {
+      throw new IFYError(
+        ERRORS.invalid_request,
+        'dom.upload() takes a file variable (IFY.variables.get of a type:file declaration)'
+      );
+    }
+
+    const wanted = isText(selector) ? selector.trim() : '';
+    if (!wanted) throw new IFYError(ERRORS.invalid_request, 'a DOM operation needs a selector');
+
+    const expression =
+      `(() => { const element = document.querySelector(${JSON.stringify(wanted)});` +
+      ` return element instanceof HTMLInputElement && element.type === 'file' ? element : null; })()`;
+    const found = await this.cdp.command('Runtime.evaluate', {
+      expression,
+      returnByValue: false,
+      objectGroup: 'ify-file-upload'
+    });
+    const objectId = found?.result?.objectId;
+    if (!objectId) {
+      throw new IFYError(ERRORS.invalid_request, `no file input matches "${wanted}"`);
+    }
+
+    try {
+      await this.cdp.command('DOM.setFileInputFiles', { files: [file.path], objectId });
+    } finally {
+      try {
+        await this.cdp.command('Runtime.releaseObject', { objectId });
+      } catch {
+        // Releasing the remote handle is housekeeping; the upload has already been decided.
+      }
+    }
+
+    return {
+      ok: true,
+      selector: wanted,
+      uploaded: true,
+      name: typeof file.name === 'string' ? file.name : null,
+      size: Number.isInteger(file.size) ? file.size : null,
+      fileType: typeof file.fileType === 'string' ? file.fileType : null
+    };
   }
 
   /** Browser-level operations that do not need the payload to hold any CDP privilege itself. */

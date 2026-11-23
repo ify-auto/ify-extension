@@ -293,6 +293,17 @@ function bootstrap(config) {
     return wanted;
   }
 
+  /** A file value is the local server's reference, resolved with an absolute stored path. */
+  function isFileReference(value) {
+    return Boolean(
+      value &&
+        typeof value === 'object' &&
+        value.kind === 'file' &&
+        typeof value.path === 'string' &&
+        value.path.trim()
+    );
+  }
+
   function waitFor(selector, timeoutMs) {
     const limit = Number.isFinite(timeoutMs) ? Math.max(1000, timeoutMs) : 15000;
     return new Promise(function (resolve) {
@@ -505,7 +516,14 @@ function bootstrap(config) {
       return domRun('click', { selector: selector });
     },
     fill: function (selector, value) {
-      return domRun('fill', { selector: selector, value: value === undefined ? '' : value });
+      const wanted = selectorOf({ selector: selector });
+      // A file variable cannot be typed into an input. It travels to the worker, which performs the
+      // browser's real file-selection operation; every other value stays a local page operation.
+      if (isFileReference(value)) return call('dom.upload', { selector: wanted, file: value });
+      return domRun('fill', { selector: wanted, value: value === undefined ? '' : value });
+    },
+    upload: function (selector, file) {
+      return call('dom.upload', { selector: selectorOf({ selector: selector }), file: file });
     },
     wait: function (selector, timeoutMs) {
       return domRun('wait', { selector: selector, timeoutMs: timeoutMs });

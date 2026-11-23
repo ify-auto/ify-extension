@@ -443,6 +443,26 @@ IFY.variables.list();             // every declared path (diagnostics)
 * an undeclared or unavailable variable is refused by the **server's** code (`undeclared_variable`,
   `data_missing`, `profile_required`, …), carried through unchanged.
 
+#### File variables
+
+A manifest declaration `{ "type": "file" }` (optionally with `fileType`/`mediaType`, default `image`, and
+`accept`) resolves to the same reference shape the local server returns, including the absolute `path` of
+the bytes it stored under `data/media/files/<profile-id>/`. A file is not text, so it cannot be typed into
+an input. Give the reference to the upload operation instead:
+
+```js
+const photo = await IFY.variables.get('documents.photo'); // { kind, name, mime, fileType, size, path, … }
+await IFY.dom.upload('input[type=file]', photo);
+
+// Equivalent, so an existing form helper can be reused:
+await IFY.dom.fill('input[type=file]', photo);
+```
+
+`IFY.dom.upload` is performed by the worker through CDP `DOM.setFileInputFiles`, after finding the input
+with `Runtime.evaluate`; the page never receives debugger privilege and never fabricates a `File`. A
+missing input, a non-file reference, or a browser refusal rejects with the normal `IFY` error code. The
+local server reports a deleted file as `data_missing` before the payload ever sees a path.
+
 ### 8.3 Mailbox — the session profile's account
 
 ```js
@@ -640,7 +660,7 @@ document matched  ─▶ execution #1 (script "diagnose") ─▶ returns
 | `IFY.event.send('progress', data)` | declaration + agreement gate, then **notifies** (the local server owns it) | `event:notify` `type=progress` (+ correlated ack) |
 | `IFY.proxy.rotate()` | asks which proxy is next, then applies it | `event:request` `use: proxy.rotate` |
 | `IFY.proxy.set/clear` | applies it locally | nothing |
-| `IFY.dom.*` | a DOM operation in this document, performed in the page | nothing |
+| `IFY.dom.*` | a DOM operation in this document, performed in the page; `dom.upload`/`dom.fill` with a file reference finds the input and sets its files through CDP | nothing for ordinary DOM; `dom.upload` stays worker-local |
 | `IFY.browser.url` | read from the page | nothing |
 | `IFY.browser.navigate/reload` | one CDP consumer, `Page.navigate` / `Page.reload`, released | nothing |
 | `IFY.browser.open` | `chrome.tabs.create` | nothing |
