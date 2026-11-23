@@ -488,23 +488,26 @@ await IFY.event.send('progress', {
 ```
 
 `progress` is the ONE event type that travels as an EVENT **notification** instead of a correlated request.
-The local server owns it: it associates the event with the session the execution belongs to, keeps the
-latest progress on that session, and publishes `session.progress` to the Sessions page, which renders the
-status, the message and a progress bar, and plays the requested sound when the status changes. The event never
-reaches the main server, so no main-server event record exists for it.
+The local server owns it: it associates the event with the session the execution belongs to, records each
+step outcome on that session (and persists the record with the session row), and publishes
+`session.progress` to the Sessions page, which renders the status, the steps and a progress bar, and plays
+the requested sound when the status changes. Starting or stopping a session never clears that display. The
+event never reaches the main server, so no main-server event record exists for it.
 
 The payload's object is carried **unchanged** (the extension interprets neither a status nor a sound):
 
 | field | type | meaning |
 |---|---|---|
-| `status` | string | any words the payload chooses — there is no enum |
-| `message` | string | an optional longer description |
+| `status` | string | the payload's own step outcome/status. `success`, `fail` and `skip` are the three STEP OUTCOMES; `stop`/`stopped` ends the run; any other words are shown as a banner |
+| `message` | string | the step name (the payload's own), or a longer description |
 | `audio` | string | optional logical sound: `notification`, `notice`, `error`, `warning`, `success` |
-| `current` | number | optional completed units (decimals allowed) |
-| `total` | number | optional total units |
+| `current` | number | optional completed units / the 1-based position of the reported step |
+| `total` | number | optional total units / total steps |
+| `steps` | array | optional explicit step list (`{ name, status }` with the three outcomes) |
 
 Every field is optional; unknown extra properties are ignored, and a malformed number is dropped rather than
-failing the event. The declaration and agreement gates still apply, so `progress` must be declared in
+failing the event. A `stop`/`stopped` status marks every remaining uncompleted step `skip` and finishes the
+display. The declaration and agreement gates still apply, so `progress` must be declared in
 `schema.events[]` like any other type. The promise resolves to `{ ok: true, notified: true }` once the
 notification is written to the socket; the server's `event/result` acknowledgement is correlated with the
 notification id and needs no one to wait for it.
