@@ -35,6 +35,10 @@ const state = {
   document: { id: 'DOC-1', url: 'https://morocco.blsinternational.com/visa' },
   urls: { 9: 'https://morocco.blsinternational.com/visa' },
   failScript: null,
+  /** A script name whose `executeScript` call waits for the test to release it. */
+  slowScript: null,
+  /** Releases the slow script (set when it starts). */
+  releaseSlow: null,
   /** Every message the worker posted back into the page. */
   posted: []
 };
@@ -120,6 +124,13 @@ globalThis.chrome = {
         state.scripts.push({ tabId, frameId, name: job.name, token: job.state.token });
         if (state.failScript && job.name === state.failScript) {
           return [{ result: { ok: false, code: 'script_failed', message: 'the script threw on purpose' } }];
+        }
+        if (state.slowScript && job.name === state.slowScript) {
+          // A PAYLOAD THAT IS STILL WORKING: the call does not resolve until the test releases it, exactly
+          // like a run that watches a calendar.
+          return new Promise((resolve) => {
+            state.releaseSlow = () => resolve([{ result: { ok: true, name: job.name, value: { ok: true, slow: true } } }]);
+          });
         }
         return [{ result: { ok: true, name: job.name, value: null } }];
       }
@@ -395,6 +406,42 @@ check(injector.state().executions[0] === 'RUN-OTHER', 'and it is the other sessi
 check(bridge.sessionsOf(9).length === 0, 'and no page bridge is left for the tab');
 check(state.debuggerCalls.filter((call) => call.method === 'attach').length === 0, 'NO attach ever happened');
 check(state.debuggerCalls.filter((call) => call.method === 'detach').length === 0, 'and no detach was needed');
+
+section(11, 'a payload that is still running does not hold the start answer');
+// A FRESH document on its own tab, and a script that only settles when this test says so.
+state.document = { id: 'DOC-SLOW', url: 'https://morocco.blsinternational.com/visa' };
+state.urls[12] = state.document.url;
+registry.claim(12, 'SESSION-1');
+state.slowScript = 'diagnose';
+
+const startedAt = Date.now();
+const longRun = await injector.run({ tabId: 12, frameId: 0, url: state.document.url });
+const elapsed = Date.now() - startedAt;
+
+check(longRun.ok === true, 'the injection answers while the script is still working', JSON.stringify(longRun).slice(0, 200));
+check(elapsed < 3000, 'and it answers inside the grace, not after the run', `${elapsed} ms`);
+check(longRun.scripts.join(',') === 'diagnose,submit', 'every declared script was STARTED, in order');
+check(
+  longRun.executed?.find((entry) => entry.name === 'diagnose')?.started === true,
+  'the running one is reported as started, not as a value',
+  JSON.stringify(longRun.executed)
+);
+check(
+  longRun.executed?.find((entry) => entry.name === 'submit')?.ok === true,
+  'and the script after it still ran and settled'
+);
+check(injector.state().executions.length >= 1, 'the running execution stays registered');
+check(state.debuggerCalls.length === 0, 'still without a debugger call');
+
+// THE RUN SETTLES LATER, AND ITS OUTCOME IS STILL REPORTED.
+state.releaseSlow?.();
+await new Promise((resolve) => setTimeout(resolve, 20));
+check(
+  statuses.some((entry) => entry.name === 'script.completed'),
+  'the finished run is reported as a status when it settles'
+);
+state.slowScript = null;
+await injector.forget(12);
 
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exitCode = fail === 0 ? 0 : 1;

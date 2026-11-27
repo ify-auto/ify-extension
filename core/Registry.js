@@ -30,6 +30,15 @@ export class Registry {
     this.pages = new Map();
     /** tabId -> sessionId — the tabs a session owns, so payload code never runs in a stranger's tab. */
     this.claims = new Map();
+    /**
+     * sessionId -> Set(tabId) — the tabs THIS RUNTIME OPENED for that session.
+     *
+     * A CLAIM AND AN OPEN ARE NOT THE SAME THING. A session claims the operator's own tab (`start` names
+     * it), and closing that on a stop would close a window the operator opened for themselves. Only a tab
+     * the runtime created is the session's to close, so `openTarget` records it here and CONTROL `stop`
+     * closes exactly these.
+     */
+    this.opened = new Map();
     /** Whether the observation lifecycle is running (CONTROL start/stop). */
     this.observing = false;
   }
@@ -75,6 +84,7 @@ export class Registry {
     for (const [tabId, owner] of this.claims.entries()) {
       if (owner === key) this.claims.delete(tabId);
     }
+    this.opened.delete(key);
     if (session) this.log('session-ended', key);
     return { removed: session !== null, ended };
   }
@@ -139,6 +149,39 @@ export class Registry {
     return this.claims.delete(Number(tabId));
   }
 
+  /**
+   * Records one tab that THIS RUNTIME opened for one session — the tab a `stop` closes.
+   *
+   * Only an integer id and a real session are recorded: an open the runtime cannot name is not a tab it may
+   * later close.
+   */
+  markOpened(tabId, sessionId) {
+    if (!Number.isInteger(Number(tabId)) || !isText(sessionId)) return null;
+    const key = String(sessionId);
+    if (!this.opened.has(key)) this.opened.set(key, new Set());
+    this.opened.get(key).add(Number(tabId));
+    return Number(tabId);
+  }
+
+  /** Every tab this runtime opened for one session, in open order. */
+  openedBy(sessionId) {
+    return [...(this.opened.get(String(sessionId ?? '')) ?? [])];
+  }
+
+  /** Every tab this runtime opened, whoever the session is: `{ tabId, sessionId }`. */
+  openedTabs() {
+    return [...this.opened.entries()].flatMap(([sessionId, tabs]) =>
+      [...tabs].map((tabId) => ({ tabId, sessionId }))
+    );
+  }
+
+  /** Forgets one tab an open recorded (it was closed, or it disappeared on its own). */
+  forgetOpened(tabId) {
+    const id = Number(tabId);
+    for (const tabs of this.opened.values()) tabs.delete(id);
+    return id;
+  }
+
   /** Ends every execution and forgets every session (a stop, a disconnect, a payload replacement). */
   reset(reason = 'runtime_stopped') {
     const ended = [];
@@ -150,6 +193,7 @@ export class Registry {
     this.sessions.clear();
     this.pages.clear();
     this.claims.clear();
+    this.opened.clear();
     return { ok: true, ended };
   }
 
@@ -162,7 +206,8 @@ export class Registry {
       sessions: [...this.sessions.values()].map((session) => session.state()),
       executions: [...this.executions.values()].map((execution) => execution.state()),
       pages: [...this.pages.values()].map((page) => ({ ...page })),
-      claims: [...this.claims.entries()].map(([tabId, sessionId]) => ({ tabId, sessionId }))
+      claims: [...this.claims.entries()].map(([tabId, sessionId]) => ({ tabId, sessionId })),
+      opened: this.openedTabs()
     };
   }
 }

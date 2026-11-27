@@ -43,14 +43,21 @@ export class Dispatcher {
     return sent;
   }
 
-  /** One-way application event. */
+  /**
+   * One-way application event.
+   *
+   * THE ID MUST BE UNIQUE PER SEND, because the local server dedupes a repeated id per connection: a
+   * notification that reuses an id is acknowledged and DROPPED. Two events can easily share a millisecond —
+   * a payload that reports the remaining steps of a stopped run does — so the timestamp is only the sortable
+   * part of the id, never the whole of it. The counter makes every send distinct.
+   */
   notify(type, data = {}, extra = {}) {
     this.counters.notify += 1;
     return this.send(
       envelope({
         endpoint: ENDPOINTS.event,
         action: EVENT.notify,
-        id: `NTF-${this.now().getTime().toString(36).toUpperCase()}`,
+        id: `NTF-${this.now().getTime().toString(36).toUpperCase()}-${this.counters.notify.toString(36).toUpperCase()}`,
         data: { type, ...(isPlain(data) ? data : {}), ...(isPlain(extra) ? extra : {}) }
       })
     );
@@ -64,7 +71,7 @@ export class Dispatcher {
       envelope({
         endpoint: ENDPOINTS.event,
         action: EVENT.status,
-        id: `STA-${this.now().getTime().toString(36).toUpperCase()}`,
+        id: `STA-${this.now().getTime().toString(36).toUpperCase()}-${this.counters.status.toString(36).toUpperCase()}`,
         data: { state, details: isPlain(details) ? details : {} }
       })
     );

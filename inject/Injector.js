@@ -37,6 +37,33 @@ const refusal = (error, message, extra = {}) => ({ ok: false, error, message, ..
 /** How long one payload script may take before its run is reported as failed. */
 const SCRIPT_TIMEOUT_MS = 120000;
 
+/**
+ * HOW LONG AN INJECTION WAITS FOR A SCRIPT TO SETTLE BEFORE IT ANSWERS `started`.
+ *
+ * A payload's run is its own work: it may log in, wait for a consent mail and watch a calendar for
+ * minutes. CONTROL `start` must answer when the document is INJECTED and the scripts have BEGUN, not when
+ * the run ends — otherwise the local server gives up at its own 30 s budget and reports
+ * `command_uncertain` ("the extension did not answer in time") while the payload is working normally.
+ *
+ * A script that throws at once still refuses the injection, because it settles inside this grace.
+ */
+const SCRIPT_START_GRACE_MS = 2000;
+
+/**
+ * Resolves with the promise's value, or `null` when it is still running after `ms`.
+ *
+ * The timer is always cleared, so a settled script leaves no wake-up behind.
+ */
+function within(promise, ms) {
+  let timer = null;
+  const late = new Promise((resolve) => {
+    // NOT unref'd: this deadline is what PRODUCES the answer, so the process must stay alive for it. It is
+    // short and always cleared, so it never becomes a stray wake-up.
+    timer = setTimeout(() => resolve(null), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 export class Injector {
   /**
    * @param {object} options
@@ -245,7 +272,20 @@ export class Injector {
           });
           this.runtimes.set(execution.id, { execution, runtime });
 
-          const verdict = await this.runScript({ tabId, frameId, session, matched, execution });
+          // STARTED, NOT AWAITED. See SCRIPT_START_GRACE_MS: the injection answers once the run has BEGUN,
+          // and `watch()` reports the outcome the run eventually produces. A script that settles inside the
+          // grace is still answered exactly as before, so an immediately broken payload refuses the start.
+          const running = this.runScript({ tabId, frameId, session, matched, execution });
+          const verdict = await within(running, SCRIPT_START_GRACE_MS);
+
+          started.push(execution.id);
+
+          if (verdict === null) {
+            this.watch(execution, running);
+            executed = [...executed, { name: entry.name, ok: true, started: true }];
+            continue;
+          }
+
           if (!verdict || verdict.ok !== true) {
             failure = {
               error: verdict?.code ?? ERRORS.script_failed,
@@ -261,7 +301,6 @@ export class Injector {
           // THE EXECUTION STAYS REGISTERED. Its document is alive, so a request that arrives after the
           // script returned (a timer, a promise chain, a second call) is served, not refused. It ends when
           // its DOCUMENT ends — never because a debugger session ended.
-          started.push(execution.id);
         }
       }
     } finally {
@@ -315,6 +354,10 @@ export class Injector {
       url: documentUrl,
       documentId,
       scripts: injected,
+      // WHICH SCRIPT STARTED, and whether it settled: `{ name, ok, value }` for one that answered inside the
+      // grace, `{ name, ok, started: true }` for one that is still working. The run's own outcome is
+      // reported by the payload's progress and by `watch()`.
+      executed,
       executions: started,
       mode: 'bridge'
     };
@@ -476,6 +519,31 @@ export class Injector {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Follows a script that was still running when the injection answered.
+   *
+   * Its outcome is NOT lost: it is logged with the execution it belongs to, and a failure ends that
+   * execution. The run itself is reported to the operator by the payload's own progress, so nothing here
+   * waits for it or repeats it.
+   */
+  watch(execution, running) {
+    const settle = (verdict) => {
+      if (verdict?.ok === true) {
+        this.note('script.completed', { execution: execution.id, script: execution.script });
+        return null;
+      }
+      this.note('script.failed', {
+        execution: execution.id,
+        script: execution.script,
+        error: verdict?.code ?? null,
+        message: verdict?.message ?? null
+      });
+      return this.end(execution.id, 'script_failed');
+    };
+
+    running.then(settle, (error) => settle({ ok: false, message: String(error?.message ?? error) }));
   }
 
   /** The next internal execution id. It is NOT the server's run id; `runId` carries that. */

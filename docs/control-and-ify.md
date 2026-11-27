@@ -116,7 +116,7 @@ Every message is one envelope: `v`, `endpoint`, `action`, `id`, `replyTo`, `ok`,
 |---|---|---|
 | `hello` | `{ extensionId, profile, label, version, executing }` | `ready` or `refused` |
 | `start` | `{ sessionId, executionId, variables, agreement, targets, url, pageId, tabId?, tabs? }` | `{ sessionId, executionId, observing, tabs, opened, injected }` |
-| `stop` | `{ sessionId? }` | `{ sessionId, ended, observing }` |
+| `stop` | `{ sessionId? }` | `{ sessionId, ended, closed, observing }` |
 | `config` | `{ sessionId?, executionId?, variables?, agreement?, tabs? }` | `{ sessionId, executionId }` |
 | `open` | `{ sessionId, url, pageId? }` | `{ tabId, url, pageId, requested, injected }` |
 | `navigate` | same as `open` | same as `open` |
@@ -135,6 +135,20 @@ local ◀──control:result (replyTo CMD-1, ok:true)   "done"       ← only t
 An `id` is executed **at most once**: a redelivered `CMD-1` is acknowledged and answered from the result ring
 (256 entries) — a command is never executed twice. An unknown action is answered with `unknown_action`;
 nothing is silently dropped, and an unknown endpoint is refused as `unknown_endpoint`.
+
+**`start` answers when the payload has STARTED, not when its run ends.** A payload is a program: it may log
+in, wait for a consent mail and watch a calendar for minutes, so the injection gives a script a 2 s grace to
+settle. A script that throws inside the grace refuses the injection (`script_failed`, with the script named);
+one that is still working is reported as `started` in the answer, and its outcome is logged
+(`script.completed` / `script.failed`) when it settles. Waiting for the run would exhaust the local server's
+30 s CONTROL budget and report `command_uncertain` — "the extension did not answer in time" — while the
+payload was working exactly as designed.
+
+**`stop` closes the tabs the session OPENED.** A stop is the operator closing the work, so the window the
+session opened for it closes with it — otherwise a page nothing is driving stays behind, and the next start
+opens a second one. Only tabs this runtime created are closed (`closed: [{ tabId, closed }]` in the answer);
+a tab the operator already had open is *claimed* by the start, never removed. `ended` names the executions
+that were cancelled.
 
 **CONTROL never carries a page-injection command.** The closest it comes is `open`: *a URL to open, for a
 session*. Which scripts run, in which frame and when, is the extension's decision against the manifest — the
@@ -510,9 +524,17 @@ await IFY.event.send('progress', {
 `progress` is the ONE event type that travels as an EVENT **notification** instead of a correlated request.
 The local server owns it: it associates the event with the session the execution belongs to, records each
 step outcome on that session (and persists the record with the session row), and publishes
-`session.progress` to the Sessions page, which renders the status, the steps and a progress bar, and plays
-the requested sound when the status changes. Starting or stopping a session never clears that display. The
-event never reaches the main server, so no main-server event record exists for it.
+`session.progress` to the Sessions page, which renders the status, the steps and a progress bar the moment
+the event arrives, and **plays the sound that event attached** — every report is a new event, so a payload
+that reports three `success` steps is heard three times; only the frames the server republishes to announce
+a stored change (a stop reopening a finished display, an explicit clear) are marked `silent` and stay quiet.
+Starting or stopping a session never clears that display. The event never reaches the main server, so no
+main-server event record exists for it.
+
+**A step that has not finished is still worth reporting.** `status: "running"` (any word that is not one of
+the three outcomes) is a *banner*: it updates the status and the message without recording a step or
+attaching a sound, so a payload that announces a step when it STARTS keeps the card naming the work in
+flight instead of showing nothing until the step ends. The shipped `STEPS` script does exactly that.
 
 The payload's object is carried **unchanged** (the extension interprets neither a status nor a sound):
 

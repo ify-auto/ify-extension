@@ -456,10 +456,24 @@ export class Runtime {
     };
   }
 
-  /** CONTROL `stop` — end one session (or every session) and stop observing when none is left. */
+  /**
+   * CONTROL `stop` — end one session (or every session), close the tabs it opened, and stop observing when
+   * none is left.
+   *
+   * A STOP IS THE OPERATOR CLOSING THE WORK, so the window the session opened for it goes with it: leaving
+   * it behind leaves a page running nothing, and the next start would open a second one. ONLY the tabs this
+   * runtime OPENED are closed — a tab the operator had already (the one a `start` claimed) is theirs and is
+   * never touched. The answer names what was closed, so the local server can see the difference between
+   * "closed" and "already gone".
+   */
   async onStop(message) {
     const data = isPlain(message.data) ? message.data : {};
     const sessionId = isText(data.sessionId) ? data.sessionId : null;
+    // THE TABS ARE READ BEFORE THE SESSION IS DROPPED: unbinding/resetting forgets what it opened.
+    const closing = sessionId
+      ? this.registry.openedBy(sessionId)
+      : this.registry.openedTabs().map((entry) => entry.tabId);
+
     const ended = sessionId
       ? this.registry.unbind(sessionId)
       : { removed: true, ended: this.registry.reset('runtime_stopped').ended };
@@ -475,9 +489,20 @@ export class Runtime {
       this.state = 'authenticated';
     }
 
-    this.log('stopped', sessionId ?? 'all');
-    this.dispatcher.status('runtime.stopped', { sessionId, ended: ended.ended ?? [] });
-    return { ok: true, data: { sessionId, ended: ended.ended ?? [], observing: this.registry.observing === true } };
+    const closed = [];
+    for (const tabId of closing) {
+      const result = await this.tabs.close(tabId);
+      this.registry.forgetOpened(tabId);
+      this.registry.unclaim(tabId);
+      closed.push({ tabId, closed: result?.closed === true });
+    }
+
+    this.log('stopped', `${sessionId ?? 'all'}${closed.length ? ` tabs=${closed.map((entry) => entry.tabId).join(',')}` : ''}`);
+    this.dispatcher.status('runtime.stopped', { sessionId, ended: ended.ended ?? [], closed });
+    return {
+      ok: true,
+      data: { sessionId, ended: ended.ended ?? [], closed, observing: this.registry.observing === true }
+    };
   }
 
   /** CONTROL `config` — a session's variables, run id or event agreement changed. */
@@ -518,12 +543,17 @@ export class Runtime {
   /**
    * Opens one url for a session, waits for the document, claims the tab, and lets the manifest decide
    * whether anything runs. The extension never opens a url the local server did not name.
+   *
+   * THE TAB IS REMEMBERED AS THE SESSION'S OWN (`markOpened`), because a tab this runtime created has to be
+   * closable when the operator stops the session — a claim alone also covers the operator's own window,
+   * which a stop must never close.
    */
   async openTarget({ sessionId, url, pageId = null }) {
     const opened = await this.tabs.open(url);
     if (opened.ok !== true) return opened;
 
     this.registry.claim(opened.tabId, sessionId);
+    this.registry.markOpened(opened.tabId, sessionId);
     const ready = await this.tabs.wait(opened.tabId);
     const landed = ready.url ?? opened.url ?? url;
     this.log('target-opened', `tab=${opened.tabId} url=${landed} page=${pageId ?? '-'}`);

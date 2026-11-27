@@ -108,6 +108,24 @@ const hashes = { diagnose: await sha256(scripts.diagnose) };
 const { factory, created } = fakeSocket();
 const runtime = new Runtime({ chrome: globalThis.chrome, socketFactory: factory });
 
+/**
+ * TAB TRACKING. `create` names the tab this suite opened, `onUpdated` reports it as loaded at once (so a
+ * real `wait` resolves instead of its 45 s timeout), and `remove` records what a stop closed.
+ */
+const closedTabs = [];
+let nextTabId = 900;
+let lastCreated = null;
+globalThis.chrome.tabs.create = async ({ url }) => {
+  lastCreated = (nextTabId += 1);
+  return { id: lastCreated, url, status: 'complete' };
+};
+globalThis.chrome.tabs.onUpdated.addListener = (handler) => {
+  setTimeout(() => handler(lastCreated, { status: 'complete' }), 0);
+};
+globalThis.chrome.tabs.remove = async (tabId) => {
+  closedTabs.push(tabId);
+};
+
 const sentOf = (action) => (created[0]?.sent ?? []).filter((message) => message.action === action);
 const statusOf = (state) =>
   (created[0]?.sent ?? []).filter((message) => message.endpoint === 'event' && message.action === 'status' && message.data?.state === state);
@@ -167,7 +185,7 @@ check(runtime.state === 'synchronized', 'the runtime is synchronized');
 check(statusOf('payload.synchronized').length === 1, 'and says so as a status');
 check((await runtime.sync.status()).version === '1.5.1', 'the package is what the store holds');
 
-section(4, 'CONTROL start binds the session and begins observing');
+section(4, 'CONTROL start binds the session, claims its tab, and OPENS the manifest target');
 created[0].answer({
   v: 1,
   endpoint: 'control',
@@ -178,7 +196,7 @@ created[0].answer({
     executionId: 'EXEC-AAAA-BBBB-CCCC',
     variables: { account: { email: 'hidden@example.com' } },
     agreement: ['health'],
-    targets: [],
+    targets: ['https://example.test/apply'],
     tabId: 11
   }
 });
@@ -197,6 +215,12 @@ check(runtime.registry.owner(11) === 'SESSION-1', 'and its tab is claimed');
 check(runtime.observer.state().observing === true, 'observation is running');
 check(runtime.state === 'observing', 'the runtime is observing');
 check(statusOf('runtime.started').length === 1, 'and reports the start');
+const openedTab = runtime.registry.openedBy('SESSION-1');
+check(openedTab.length === 1, 'the manifest target was opened in ONE tab', JSON.stringify(openedTab));
+check(
+  runtime.registry.owner(openedTab[0]) === 'SESSION-1' && !openedTab.includes(11),
+  'and only THAT tab is the session\'s own (the operator\'s tab 11 is merely claimed)'
+);
 const statuses = (created[0].sent ?? []).filter((message) => message.action === 'status');
 check(
   statuses.every((message) => !JSON.stringify(message).includes('hidden@example.com')),
@@ -205,12 +229,23 @@ check(
 
 
 
-section(5, 'CONTROL stop ends the session and the observation');
+section(5, 'CONTROL stop ends the session, stops observing, and CLOSES the tab it opened');
 created[0].answer({ v: 1, endpoint: 'control', action: 'stop', id: 'CMD-STOP-0001', data: { sessionId: 'SESSION-1' } });
-await sleep(80);
+await sleep(120);
 check(runtime.registry.session('SESSION-1') === null, 'the session is gone');
 check(runtime.observer.state().observing === false, 'observation stopped');
 check(statusOf('runtime.stopped').length === 1, 'the stop is reported');
+const stopAnswer = (created[0].sent ?? []).find(
+  (message) => message.endpoint === 'control' && message.action === 'result' && message.replyTo === 'CMD-STOP-0001'
+);
+check(
+  stopAnswer?.data?.closed?.some((entry) => entry.tabId === openedTab[0] && entry.closed === true),
+  'the answer names the tab it closed',
+  JSON.stringify(stopAnswer?.data ?? null)
+);
+check(closedTabs.includes(openedTab[0]), 'the tab the session OPENED was closed by Chrome', JSON.stringify(closedTabs));
+check(!closedTabs.includes(11), 'and the operator\'s own tab was left alone', JSON.stringify(closedTabs));
+check(runtime.registry.openedBy('SESSION-1').length === 0, 'nothing is remembered as open for that session');
 
 section(6, 'a status query answers with the whole snapshot');
 created[0].answer({ v: 1, endpoint: 'event', action: 'query', id: 'QUERY-1', data: {} });
