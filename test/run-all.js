@@ -47,12 +47,17 @@ if (selected.length === 0) {
 
 const results = [];
 
+// Exit code 78 is "skipped": a live suite that needs the local-server checkout says so instead of failing
+// with a module-not-found, and a skip is never counted as a pass.
+const SKIPPED_EXIT = 78;
+
 for (const suite of selected) {
   console.log(`\n=== ${suite.name} ===============================================`);
   const started = Date.now();
   const run = spawnSync(process.execPath, [resolve(here, suite.file)], { stdio: 'inherit', cwd: resolve(here, '..') });
   const duration = Date.now() - started;
-  results.push({ name: suite.name, status: run.status === 0 ? 'PASS' : 'FAIL', duration, code: run.status });
+  const status = run.status === 0 ? 'PASS' : run.status === SKIPPED_EXIT ? 'SKIP' : 'FAIL';
+  results.push({ name: suite.name, status, duration, code: run.status });
   if (run.error) console.error(`[ify-extension] ${suite.name} could not run: ${run.error.message}`);
 }
 
@@ -61,6 +66,10 @@ for (const result of results) {
   console.log(`  ${result.status}  ${result.name.padEnd(24)} ${String(result.duration).padStart(6)} ms`);
 }
 
-const failed = results.filter((result) => result.status !== 'PASS');
-console.log(`\n${results.length - failed.length}/${results.length} suites passed`);
+const failed = results.filter((result) => result.status === 'FAIL');
+const passed = results.filter((result) => result.status === 'PASS');
+const skipped = results.filter((result) => result.status === 'SKIP');
+console.log(
+  `\n${passed.length}/${results.length} suites passed${skipped.length ? `, ${skipped.length} skipped (local-server checkout not present)` : ''}`
+);
 process.exitCode = failed.length === 0 ? 0 : 1;

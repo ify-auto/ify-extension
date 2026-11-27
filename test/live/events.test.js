@@ -53,11 +53,15 @@ import {
   findChrome,
   freePort,
   redact,
+  skipWithoutLocal,
   sleep,
   testKeypair,
   until
 } from './harness.js';
 import { startLocal } from './local.js';
+
+// This suite drives the REAL local server, so it needs that checkout beside this one.
+skipWithoutLocal('live/events');
 
 let pass = 0;
 let fail = 0;

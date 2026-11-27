@@ -24,7 +24,29 @@ import { createServer as createNetServer } from 'node:net';
 
 export const here = dirname(fileURLToPath(import.meta.url));
 export const extensionRoot = resolve(here, '..', '..');
-export const localRoot = resolve(extensionRoot, '..', 'local');
+
+/**
+ * THE LOCAL-SERVER CHECKOUT these live tests drive.
+ *
+ * The platform is published as three repositories split from one working tree, and the live tests need the
+ * local server as the REAL thing (its composition root, its pipeline, its socket gateway). In the monorepo
+ * it is `local/` next door; in a split checkout it is a separate clone named by `BLS_LOCAL_ROOT`. A live
+ * suite that finds nothing there calls `skipWithoutLocal()` instead of failing with a module-not-found.
+ */
+export const localRoot = (() => {
+  const named = typeof process.env.BLS_LOCAL_ROOT === 'string' ? process.env.BLS_LOCAL_ROOT.trim() : '';
+  return named ? resolve(named) : resolve(extensionRoot, '..', 'local');
+})();
+
+/** Whether the local-server checkout is here (its composition root is the marker). */
+export const hasLocal = () => existsSync(resolve(localRoot, 'src', 'app.js'));
+
+/** Ends a live suite as SKIPPED when the local-server checkout is not here. Exit code 78 = skipped. */
+export function skipWithoutLocal(suite) {
+  if (hasLocal()) return;
+  console.log(`\nSKIP  ${suite} needs the local-server checkout (${localRoot}); set BLS_LOCAL_ROOT to it`);
+  process.exit(78);
+}
 
 export const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 

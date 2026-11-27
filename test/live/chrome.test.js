@@ -33,9 +33,12 @@ import {
   workerTarget
 } from './cdp.js';
 import { buildPayload, createFixtureSite, createStubMain } from './fixture.js';
-import { createArtifacts, extensionRoot, findChrome, chromeVersion, freePort, redact, sleep, testKeypair, until } from './harness.js';
+import { createArtifacts, extensionRoot, findChrome, chromeVersion, freePort, redact, skipWithoutLocal, sleep, testKeypair, until } from './harness.js';
 import { startLocal } from './local.js';
 import { DENIED, FAILING, GOTO, MAIN, NETWORK, PLAIN, RELOAD, SECOND, TOOLS } from './scripts.js';
+
+// This suite drives the REAL local server, so it needs that checkout beside this one.
+skipWithoutLocal('live/chrome');
 
 let pass = 0;
 let fail = 0;

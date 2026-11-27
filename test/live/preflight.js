@@ -15,8 +15,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildPayload, createFixtureSite, createStubMain } from './fixture.js';
-import { createArtifacts, freePort, testKeypair } from './harness.js';
+import { createArtifacts, freePort, skipWithoutLocal, testKeypair } from './harness.js';
 import { startLocal } from './local.js';
+
+// This suite drives the REAL local server, so it needs that checkout beside this one.
+skipWithoutLocal('live/preflight');
 
 let pass = 0;
 let fail = 0;
