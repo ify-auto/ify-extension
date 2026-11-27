@@ -1,171 +1,83 @@
-# /extension/ — the IFY browser runtime
+# ify-extension
 
-This is an **independent browser runtime**. It receives payload manifests and scripts from the IFY local
-server, keeps its own payload state, observes pages, decides when and where the manifest applies, runs the
-payload's scripts in the page's own world with `chrome.scripting`, and exposes the standard `IFY` runtime to
-them.
+The IFY runtime for Chrome. It works inside the browser you already use: the pages a session opens are
+driven by the payload your IFY account delivers, in that browser, with that Chrome profile.
 
-**The debugger is optional.** A payload executes, reads the DOM, and calls `IFY.variables`, `IFY.mailbox`,
-`IFY.event` and ordinary `IFY.dom` operations with `chrome.debugger` **detached**. `IFY.cdp` is the only
-thing that attaches it, on the first CDP operation, and it lets go when the payload is done with CDP.
-The ONE DOM exception is a file upload (`IFY.dom.upload`, or `IFY.dom.fill` given a file reference),
-which uses CDP's file-input command because a page cannot put a real file into an input by itself.
+It does not start a browser and it does nothing on its own — it needs the
+[IFY local server](https://github.com/ify-auto/ify-local) running on the same machine.
 
-The local server still manages the system — sessions, variables, mailbox, payload verification, accounts —
-but it no longer commands individual page injections. `CONTROL`, `PAYLOAD` and `EVENT` are the only three
-logical endpoints, and they share **one** authenticated WebSocket per instance.
-
-This directory is the project's Chrome runtime. The old `/browser/` bridge was retired and is no longer
-part of the repository.
-
-## Load it
-
-1. `chrome://extensions` → **Developer mode** → **Load unpacked** → this `extension/` folder.
-2. Open its **Options** page and confirm the local server address (default `http://127.0.0.1:4319`).
-3. Start the local server (`cd ../local && npm start`). The extension connects, presents its stored
-   `EXT-…` identity (or is issued one on first contact), and appears in `GET /api/extension/runtime`.
-4. Start a session on it: `POST /api/extension/control { extensionId, action: "start", sessionId }`.
-
-Every Chrome **profile** is its own instance: the identity lives in that profile's `chrome.storage.local`,
-never in the package. Two profiles carrying this one directory hold two ids, two sockets, two payload
-caches and two execution registries.
-
-## What it does
-
-```
-connect ─▶ hello (identity) ─▶ ready ─▶ PAYLOAD package ─▶ CONTROL start
-                                                              │
-                     navigation / SPA / frame / new target ◀───┘
-                                    │
-        manifest match ──▶ inject (chrome.scripting + page bridge) ──▶ IFY ──▶ EVENT
-                                    │
-                                    └── IFY.cdp ──▶ chrome.debugger (attached on demand, released after)
-```
-
-| Responsibility | Where |
+| | |
 |---|---|
-| Identity, address, label, stored payload | `core/Config.js` |
-| Sessions, executions, tab claims | `core/Registry.js` |
-| Lifecycle and the three endpoints | `core/Runtime.js` |
-| One WebSocket, heartbeat, reconnection | `transport/Socket.js` |
-| Acknowledgement, results, idempotency | `transport/Router.js` |
-| The page ↔ worker lane (Ports, documents, identity) | `bridge/Bridge.js`, `bridge/Relay.js` |
-| DOM and navigation served to one execution | `bridge/Frame.js` |
-| CDP lifecycle: consumers, attach/detach, commands, events | `cdp/Engine.js` |
-| Targets, frames, loader ids, contexts | `cdp/Targets.js` |
-| Reference-counted domain ownership | `cdp/Domains.js` |
-| Manifest mirror, page matching | `payload/Manifest.js` |
-| Package validation and hashing | `payload/Sync.js` |
-| Autonomous injection and its ownership | `inject/Injector.js`, `inject/Ownership.js` |
-| The IFY runtime class | `runtime/IFY.js` |
-| The page-world facade (native DOM, bridge transport) | `runtime/Facade.js` |
-| EVENT notifications, requests, status | `events/Dispatcher.js` |
-| Tabs, navigation observation, proxy, browser-level navigation | `browser/` |
+| **Requirements** | Chrome 116+ · the IFY local server running |
+| **Install** | `chrome://extensions` → **Developer mode** → **Load unpacked** → this folder |
+| **Configure** | **Options** → **Address** `http://127.0.0.1:4319` |
 
-## What it deliberately does not do
+## Requirements
 
-* **No per-page command.** The local server cannot say "inject this script into this page". It says
-  "start this session" or "open this url", and the manifest decides what runs.
-* **No debugger for normal work.** Startup, session start, payload sync, injection and every
-  `IFY.context`/`variables`/`mailbox`/`event`/`dom` call run with the debugger detached.
-* **No permanently attached debugger.** `IFY.cdp` acquires a consumer for the execution, releases it when
-  the payload's script is done with CDP (immediately if it never subscribed), and detaches on the last one.
-* **No raw debugger in a page.** A payload reaches CDP only through `IFY.cdp`, in the worker: the full
-  `chrome.debugger` interface (no allowlist, no capability declaration). The page itself only has a
-  forwarding shell.
-* **No payload-owned session.** The page cannot name a session or a run; both come from CONTROL `start`,
-  and a request is attributed to the DOCUMENT its Port belongs to.
-* **No duplicate execution.** One document (`tab:frame:documentId:url:page`) is injected once.
-* **No silent success.** A refusal keeps the local server's own code; an unsupported CDP method is
-  refused by name; a CDP failure is `cdp_attach_failed` / `cdp_detached` / `cdp_target_closed` /
-  `cdp_command_failed`, never a bare string.
+- **Chrome 116 or newer** (or a Chromium build of that version).
+- The [IFY local server](https://github.com/ify-auto/ify-local) installed, running, and signed in.
+- Nothing else: there is no build step and no `npm install` — the folder you download *is* the extension.
 
-## The page API
+## Install
 
-```js
-const email = await IFY.variables.get('email');            // → schema.variables.account.email
-const same  = await IFY.account.email.get();               // the same declaration, as a path
-const mail  = await IFY.mailbox.get({ folder: 'inbox' });
-const old   = await IFY.mail.get('from:appointments@example.com');
+1. Download this repository (**Code → Download ZIP**) and unzip it to a permanent folder. Chrome loads the
+   extension from that folder, so do not delete or move it afterwards.
+2. Open `chrome://extensions`, switch on **Developer mode**, click **Load unpacked**, and choose the folder
+   (the one containing `manifest.json`).
+3. Open its **Options** — `chrome://extensions` → **Details** → **Extension options** — and fill in:
 
-await IFY.event.send('booking.started', { page: location.href });
+   | field | what it is |
+   |---|---|
+   | **Address** | your local server, `http://127.0.0.1:4319` unless you changed `LOCAL_PORT` |
+   | **Label for this Chrome profile** | any name you recognise, e.g. `Profile 1` |
 
-await IFY.dom.fill('#email', await IFY.variables.get('email'));   // in the page, no debugger
-await IFY.dom.upload('input[type=file]', await IFY.variables.get('photo')); // CDP: real file input
-await IFY.dom.click('#submit');
-await IFY.browser.navigate('https://example.com/next');           // CDP, one consumer per call
+   Then **Save and reconnect**.
 
-// Optional, and only when the manifest declares "cdp":
-const sub = await IFY.cdp.on('Network.requestWillBeSent', (params) => { … });
-await IFY.cdp.command('Network.getAllCookies');
-sub.off();
-```
+4. Start the local server. The extension connects to it; **State** shows the identity it was given
+   (`EXT-…`) and the connection, and the local panel lists the instance on **Sessions → Extensions**.
 
-Variables, mailbox and events are **correlated EVENT requests**: the answer is the local server's, and it
-resolves the exact promise that asked. The extension never holds variable or mailbox data. DOM and
-`browser.url` never leave the page at all.
+Every Chrome **profile** is its own instance: load the extension once per profile you want to use, and each
+one gets its own identity and its own list card. Profiles never share one.
 
-The full guide — installing and addressing an instance, driving it with CONTROL over the socket, and every IFY
-call with the exact message it sends — is [`docs/control-and-ify.md`](docs/control-and-ify.md).
+## Use it
 
+1. Open the local panel (<http://127.0.0.1:4319>) and sign in with your BLS access key.
+2. **Sessions** → **New session** → choose the profile and **this** instance → **Start**.
+3. The session opens its pages in this browser and the payload does the work. Leave Chrome open; you can
+   keep using other tabs.
+4. **Stop** on the session card when the run is over — the tabs the session opened are closed, and your
+   own tabs are never touched.
 
-## Tests
+The **Options** page is also the health check: **State** is the identity and the connection, and **Recent
+log** is the last messages. From there you can **Request payload** again, **Reconnect**, **Disconnect**, or
+**Forget identity** (which makes this profile a new instance on the next connect).
 
-```bash
-node test/run-all.js            # every suite that does NOT need Chrome (unit + contract)
-node test/run-all.js unit       # protocol, manifest, payload, router, engine, bridge, IFY, facade, injector, runtime
-node test/run-all.js contract   # a real listener, a real socket, the real gateway
-node test/run-all.js live       # REAL Chrome: the server-side preflight, then the live suite
-node test/check.js              # every module imports (catches a broken import path)
-```
+From the panel's **Sessions → Extensions** tab you can **Sync** (re-send the payload), **Open…** (open a URL
+in this browser) and **Clear proxy**.
 
-`test/live/` launches real browsers and is documented in
-[`test/live/README.md`](test/live/README.md); its measured result is
-[`docs/live-verification.md`](docs/live-verification.md).
+## What it keeps
 
-## Platform notes (measured while building this)
+Only what it needs, in this Chrome profile's own storage: the identity, the local server address, the label,
+and the payload it was given. Your account, your variables and your mailbox stay in the local server — this
+extension never holds them, and it does not talk to the IFY main server at all.
 
-* **A service worker and a WebSocket.** Messages reset the worker's idle timer, so the socket's heartbeat
-  keeps the worker alive while it is connected; a `chrome.alarms` revival covers a suspension anyway.
-* **The page ↔ worker lane is a Port, not CDP.** The Injector injects `bridge/Relay.js` into the ISOLATED
-  world with `chrome.scripting`; it holds a `chrome.runtime.connect` Port and forwards `postMessage` traffic.
-  Chrome fills in `port.sender` with the **tab, frame and document id**, which is what attributes a request.
-* **A bfcached page is not a dead page.** When Chrome puts a page holding the Port into the back/forward
-  cache it closes the channel and sets `runtime.lastError`; the relay consumes that error, waits through
-  `pagehide` (`persisted: true`), and reopens the Port on `pageshow` (`persisted: true`). The live suite
-  proves the worker re-binds the same document (`test/live/bfcache.test.js`).
-* **`chrome.scripting.executeScript` awaits a returned promise** (measured in this project's own probe), so
-  the verdict the Injector reads is the script's real outcome. A rejected promise resolves to `undefined`,
-  which is why the facade returns a verdict object instead of throwing.
-* **A DOM operation is not a privilege.** `IFY.dom.*` and `IFY.browser.url()` run in the page, with
-  `document`, and send no message at all. The ONE exception is a **file upload**: `IFY.dom.upload` (and
-  `IFY.dom.fill` given a file reference) must set a real input's files, so the worker uses CDP
-  `DOM.setFileInputFiles`; it stays inside the worker and never asks the local server for anything.
-* **`chrome.debugger` is exclusive.** When DevTools (or another extension) owns a tab, `attach` can fail —
-  and a payload no longer cares: it runs anyway, and only `IFY.cdp` reports `cdp_attach_failed`. On the
-  Chrome 157 build measured here, a second client was accepted, which the live suite reports as BLOCKED
-  rather than claiming a failure it did not observe.
-* **A CDP session is stateful.** `DOM.getDocument` returns a node id that only means something in the
-  session that produced it, so the execution's CDP consumer is held for the execution and released when the
-  script is done with CDP. Detaching between two commands of one payload was measured breaking the second.
-* **A relay must be told when to stop.** A Port that reconnects after a deliberate close would keep the
-  worker awake for nothing, so the worker sends `{ kind: 'close' }`, remembers the document as closed, and
-  refuses a late reconnect (a new injection re-opens it).
+## Update
 
-## Boundaries this build keeps on purpose
+Download the new ZIP, copy its contents over the same folder, then click **Reload** on the extension's card
+in `chrome://extensions`. The identity and the settings survive (they live in the browser profile, not in
+the folder). If Chrome disables the extension because the folder moved, **Load unpacked** again from the new
+path.
 
-1. **One identity path.** The id is issued by `local/src/extension/registry.js` through
-   `app.extensionRegister`; nothing here mints or repairs one.
-2. **One session authority.** `variables.get`, `mailbox.get`, `event.send` and `proxy.rotate` are resolved
-   by the local gateway, with the existing session, account and manifest rules.
-3. **One manifest authority.** Matching, script assignment, event declarations and the payload version all
-   come from the delivered manifest — the mirrors in `payload/Manifest.js` add no rule of their own.
-4. **One transport per instance.** CONTROL, PAYLOAD and EVENT share the socket; status is an EVENT; there
-   is no fourth endpoint and no second connection.
+## Remove
 
-## Documentation
+`chrome://extensions` → **Remove**. That deletes this profile's stored identity too.
 
-* [`docs/audit.md`](docs/audit.md) — the Phase-1 audit: what was inspected, which contracts are preserved,
-  which `/local/` changes were necessary and why.
-* [`docs/protocol.md`](docs/protocol.md) — every envelope, action and error code the socket carries.
+## Troubleshooting
 
+| what you see | what to do |
+|---|---|
+| it is not listed on **Sessions → Extensions** | is the local server running? does **Options → Address** match it exactly (same port)? click **Save and reconnect** |
+| **State** says it is disconnected | the local server stopped or moved to another port: fix the address, or start the server — it reconnects by itself |
+| a session starts but nothing happens | the session's profile needs its payload downloaded in the panel (**Payload**), and its variables filled in (**Profiles**); the session card names the reason |
+| Chrome shows *“started debugging this browser”* | a payload is using the browser's debugging interface (a real file upload, a page the payload navigates). It is released as soon as the payload is done with it |
+| it stopped working after you moved the folder | Chrome loads the extension from a path: **Load unpacked** again from the new location |
