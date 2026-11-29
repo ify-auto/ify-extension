@@ -101,7 +101,25 @@
       connect();
     });
 
-    port.postMessage({ kind: 'ready', url: window.location ? window.location.href : null });
+    /**
+     * THE READY REPORT, and it carries the evidence of WHEN this relay ran.
+     *
+     * `readyState: 'loading'` plus a few milliseconds on the document's clock is what a `document_start`
+     * arrival looks like; the worker reports both with the injection, so "it started at document_start" is
+     * a measured fact rather than a claim.
+     */
+    port.postMessage({
+      kind: 'ready',
+      url: window.location ? window.location.href : null,
+      readyState: typeof document !== 'undefined' && document ? document.readyState : null,
+      at: (() => {
+        try {
+          return Math.round(performance.now());
+        } catch {
+          return null;
+        }
+      })()
+    });
   };
 
   /**

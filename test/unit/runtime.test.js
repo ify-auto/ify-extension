@@ -24,6 +24,8 @@ const section = (n, title) => console.log(`\n[${n}] ${title}`);
 // ------------------------------------------------------------------ the chrome stub
 const memory = new Map();
 const navigationListeners = [];
+/** The dynamic content scripts registered right now — the `document_start` lane. */
+const early = { registered: [] };
 
 globalThis.chrome = {
   storage: {
@@ -61,7 +63,25 @@ globalThis.chrome = {
   },
   webRequest: { onAuthRequired: { addListener: () => {} } },
   proxy: { settings: { set: async () => {}, get: async () => ({ value: { mode: 'system' } }), clear: async () => {} } },
-  scripting: { executeScript: async () => [] }
+  scripting: {
+    executeScript: async () => [],
+    /** The real registration API, with Chrome's two rules: no duplicate id, and reject an unknown id. */
+    getRegisteredContentScripts: async ({ ids } = {}) =>
+      early.registered.filter((entry) => !Array.isArray(ids) || ids.includes(entry.id)),
+    registerContentScripts: async (scripts) => {
+      for (const entry of scripts) {
+        if (early.registered.some((existing) => existing.id === entry.id)) {
+          throw new Error(`duplicate content script id: ${entry.id}`);
+        }
+        early.registered.push(entry);
+      }
+    },
+    unregisterContentScripts: async ({ ids } = {}) => {
+      const keep = early.registered.filter((entry) => !(Array.isArray(ids) ? ids : [entry.id]).includes(entry.id));
+      early.registered.length = 0;
+      early.registered.push(...keep);
+    }
+  }
 };
 
 const { Runtime } = await import('../../core/Runtime.js');
@@ -215,6 +235,24 @@ check(runtime.registry.owner(11) === 'SESSION-1', 'and its tab is claimed');
 check(runtime.observer.state().observing === true, 'observation is running');
 check(runtime.state === 'observing', 'the runtime is observing');
 check(statusOf('runtime.started').length === 1, 'and reports the start');
+
+/**
+ * THE `document_start` LANE. It is registered from the DELIVERED manifest's match strings, before the
+ * session observes anything — so the first navigation of the session finds a relay in it.
+ */
+check(early.registered.length === 1, 'the document_start lane is registered when a session starts', JSON.stringify(early.registered));
+check(early.registered[0]?.runAt === 'document_start', 'at document_start');
+check(early.registered[0]?.js?.[0] === 'bridge/Relay.js', 'with the relay file');
+check(early.registered[0]?.allFrames === true && early.registered[0]?.world === 'ISOLATED', 'in every frame, in the ISOLATED world');
+check(
+  early.registered[0]?.matches?.includes('*://blsinternational.com/*'),
+  'for the payload’s own origins',
+  JSON.stringify(early.registered[0]?.matches ?? [])
+);
+check(
+  statusOf('runtime.started')[0]?.data?.details?.early?.matches?.length >= 2,
+  'and the start reports what the lane covers'
+);
 const openedTab = runtime.registry.openedBy('SESSION-1');
 check(openedTab.length === 1, 'the manifest target was opened in ONE tab', JSON.stringify(openedTab));
 check(
@@ -234,6 +272,7 @@ created[0].answer({ v: 1, endpoint: 'control', action: 'stop', id: 'CMD-STOP-000
 await sleep(120);
 check(runtime.registry.session('SESSION-1') === null, 'the session is gone');
 check(runtime.observer.state().observing === false, 'observation stopped');
+check(early.registered.length === 0, 'and the document_start lane is removed with the last session');
 check(statusOf('runtime.stopped').length === 1, 'the stop is reported');
 const stopAnswer = (created[0].sent ?? []).find(
   (message) => message.endpoint === 'control' && message.action === 'result' && message.replyTo === 'CMD-STOP-0001'

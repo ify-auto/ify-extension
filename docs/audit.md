@@ -78,7 +78,8 @@ extension/
 │   └── Sync.js                     validation (SHA-256), storage, synchronization status
 ├── inject/
 │   ├── Ownership.js                document-level dedupe and in-flight claims
-│   └── Injector.js                 page match → scripts → CDP execution → result
+│   ├── Early.js                    the document_start lane (dynamic relay registration)
+│   └── Injector.js                 page match → scripts → chrome.scripting execution → result
 ├── runtime/
 │   ├── Execution.js                one script execution in one document
 │   ├── Facade.js                   page-world IFY bootstrap (thin, execution-bound)
@@ -254,6 +255,60 @@ AFTER (a payload actually asks for CDP)
             → an unexpected detach settles pending commands with cdp_detached and the NEXT call re-attaches
 ```
 
+### The `document_start` lane (`inject/Early.js`)
+
+`chrome.scripting.executeScript` can only reach a document that already exists, so the relay used to arrive
+*after* Chrome committed the navigation — late enough that a page's own `<head>` scripts could already have
+run. `run_at: document_start` is the one guarantee that code runs first, and MV3 allows it to be DECLARED at
+runtime, so the delivered manifest stays the authority:
+
+```
+when a session starts (and when a new package arrives)
+  Injector.arm() → Sync.current().manifest.matchStrings()
+                 → matchPatterns(): `blsinternational.com`
+                      → `*://blsinternational.com/*`, `*://*.blsinternational.com/*`
+                 → chrome.scripting.registerContentScripts([{ id: 'ifyPageRelay', runAt: 'document_start',
+                      allFrames: true, world: 'ISOLATED', js: ['bridge/Relay.js'], matches }])
+
+every matching document
+  content script (document_start) → Port opens → { kind: 'ready', readyState: 'loading', at: 7 }
+  → Runtime.pageMessage → Injector.arrived(session) → the SAME run/execute as a navigation
+  → facade + scripts in the MAIN world (chrome.scripting), while the document is still parsing
+```
+
+* **It decides nothing.** The relay is not given a manifest, a session or a script. `arrived()` repeats the
+  three gates (`registry.owner`, `sync.match`, `Ownership.begin`) and a reconnect of a document that is
+  already running is refused as a duplicate before any payload is read.
+* **The lane is an optimisation, not the route.** The observer stays for SPA route changes
+  (`onHistoryStateUpdated`, `onReferenceFragmentUpdated`), for a tab that was already open when the session
+  started, and for a match string no content-script pattern can express (a bare path fragment). When
+  `registerContentScripts` is unavailable the refusal is reported and the observer lane carries on unchanged.
+* **A document with a relay is not injected with a second one.** `Bridge.exact()` proves the Port for that
+  document id is already connected, so the first `executeScript` of the injection is skipped entirely.
+* **`injectImmediately: true` is what makes it `document_start` at all.** `chrome.scripting.executeScript`
+  into a document that is still loading is otherwise DEFERRED until it becomes interactive. Measured in real
+  Chrome 158 on a page whose DOMContentLoaded was at 429.7 ms: without the flag the facade landed at 430 ms,
+  with it at 19 ms. The relay's own injection always had the flag; the facade and the payload scripts did
+  not, and that was the difference between "arrives early" and "starts early".
+* **THE PAYLOAD'S OWN CODE RUNS AT `document_start` — `chrome.userScripts`.** That API accepts CODE (not only
+  package files) and honours `runAt: 'document_start'` in `world: 'MAIN'`, so `Injector.pageScripts()` builds
+  one registered script per manifest page: the page's match strings as a synchronous guard, the facade
+  bootstrap with this session's identity, and each delivered script's source in manifest order. It records
+  `window.__ifyEarly` (`pageId`, `at`, `readyState`, each verdict), which is what `Injector.detectEarly()` reads
+  so the document is ADOPTED — executions registered, facade bound, scripts never run twice.
+  `chrome.userScripts` is exposed only with the `userScripts` permission AND the operator's "Allow User
+  Scripts" switch (Chrome 138+); without it `Early.armWorld()` reports `world_unavailable` and the relay lane
+  serves the payload instead. The facade's first call waits (bounded by `bindTimeoutMs`) for `__ifyBind`, so a
+  `document_start` script never posts a request without its document's identity.
+* **Still no debugger.** Registration and the relay are `chrome.scripting`/`chrome.userScripts` + a Port;
+  `IFY.cdp` remains the only thing that can attach, and it still does so per operation.
+
+Measured end to end by `test/live/document-start.test.js` (real Chrome 158, 52 checks, a payload the extension
+has never seen): the payload's script runs BEFORE the page's own first inline script (`__pageScriptStarted` is
+still undefined), at 8–18 ms, with `document.body === null` and `readyState: "loading"`; the relay reports
+`readyState: "loading"` at the same moment; `injection.completed.details.early` names the lane
+(`{ lane: "userScripts", at: 17.5 }`).
+
 ### Before / after — the IFY request
 
 ```
@@ -270,7 +325,7 @@ AFTER   page → postMessage → relay (ISOLATED) → Port → pageMessage(sessi
 | Suite | What it pins |
 |---|---|
 | `test/unit/bridge.test.js` | document identity from `port.sender`, reconnect rebinds, a closed document refuses a late reconnect, a new injection re-opens it, no debugger call |
-| `test/unit/injector.test.js` | injection via `chrome.scripting` only — a `chrome.debugger` stub that THROWS on `attach` stays untouched — plus sequential requests, stale documents, document replacement |
+| `test/unit/injector.test.js` | injection via `chrome.scripting` only — a `chrome.debugger` stub that THROWS on `attach` stays untouched — plus sequential requests, stale documents, document replacement, and the `document_start` lane (§12–14: the registration, the match-pattern translation, an arrival that injects no second relay, a reconnect that is a duplicate, the disarm) |
 | `test/unit/ify.test.js` | normal IFY calls acquire NO consumer; `IFY.cdp` acquires one per execution, reuses it, releases it when idle, and a detach does not invalidate the execution |
 | `test/unit/engine.test.js` | concurrent acquisitions share one attach, one release does not detach while another consumer holds, an unexpected detach settles the command and allows a re-attach, a closed target is `cdp_target_closed` |
 | `test/unit/facade.test.js` | requests travel over `postMessage`, the answer settles the right promise, DOM and `browser.url` send NOTHING |

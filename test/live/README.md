@@ -6,6 +6,7 @@ Chrome is mocked here, and a missing Chrome is a FAILED suite — never a silent
 
 ```bash
 node test/live/preflight.js     # the server side only: signed payload, session, CONTROL context
+node test/live/document-start.test.js  # the document_start lane, with a payload the extension has never seen
 node test/live/bfcache.test.js  # one Chrome: a Port survives a back/forward-cache restore
 node test/live/events.test.js   # the 3.1.0 diagnostic payload + every delivery mode, in real Chrome
 node test/live/chrome.test.js   # the whole thing, in two real Chrome profiles
@@ -73,3 +74,12 @@ Every line is `PASS`, `FAIL` or `BLOCKED`:
 * **BLOCKED** means the check could not be exercised in this environment for a stated reason (Chrome 157
   does not refuse `chrome.debugger.attach` while a DevTools session is held, so the scripting-fallback path
   could not be produced). A BLOCKED check is never counted as a pass.
+
+## `document-start.test.js` — the lane, with a payload the extension has never seen
+
+The other suites drive the real payload pipeline. This one drives the extension's own `Runtime` from its
+OPTIONS PAGE (the one extension context where `import()` of the packaged modules is allowed — it is
+disallowed in a `ServiceWorkerGlobalScope`), with a payload the test invents: its id, version, host, script
+names and script bodies are the suite's, written into the one storage key the payload store reads. Two
+different payloads are delivered in turn, so "the pattern follows the manifest" is measured rather than
+assumed. No local server is involved: the socket lane is `chrome.test.js`'s business.

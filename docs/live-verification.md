@@ -136,6 +136,46 @@ Each row was found by a real-Chrome check that failed, then fixed, then re-run g
 | 12 | the debugger stayed attached to a document long after the payload was done with CDP | the CDP consumer was the document's | the consumer is released when the script's run completes unless a subscription still needs it |
 | 13 | after `stop`, six page bridges stayed open (and one reconnected) | the relay reconnects on disconnect, so a deliberate close raced it | the worker closes the relay with a `close` message, remembers the document as closed, and refuses a late reconnect |
 
+**Status note — row 6 is now the FLOOR, not the ceiling.** Injection no longer waits for `onCommitted`, and the
+payload does not wait for Chrome either: when a session starts, the extension registers
+
+* the relay (`bridge/Relay.js`) as a dynamic `document_start` content script for the accepted manifest's
+  origins — it is what claims the document and carries the IFY traffic; and
+* **the payload's own code** with `chrome.userScripts` (`runAt: 'document_start'`, `world: 'MAIN'`) — this is
+  the lane that runs the PAYLOAD SCRIPTS at document_start.
+
+A user-script registration is global to the profile, so the code carries the page's match strings as a
+synchronous guard, the lane is armed only while exactly ONE session runs, and the worker still decides every
+request: an unclaimed document never binds, and the payload's first `IFY` call fails fast
+(`request_timeout` after `bindTimeoutMs`, 5 s) instead of hanging. **It needs the `userScripts` permission AND
+the operator's "Allow User Scripts" switch** (`chrome://extensions` → Details); without it the extension reports
+`early.world.unavailable` and the relay lane serves the payload a few milliseconds later.
+
+**Measured (CHROME 158, `test/live/document-start.test.js`, 52 checks).** The payload in that suite is invented
+by the test (`probe-alpha`, host `127.0.0.1`, then `probe-zeta`, host `localhost`); nothing about it is baked
+into the extension. Fixture pages: one whose `<head>` blocks 500 ms on a synchronous script, one whose
+DOMContentLoaded a 400 ms deferred script holds back — and both start with their OWN inline script, so
+"did the payload precede it?" is a fact, not a timestamp comparison.
+
+**Measured (CHROME 158, `test/live/document-start.test.js`).** The payload in that suite is invented by the
+test (`probe-alpha`, host `127.0.0.1`, then `probe-zeta`, host `localhost`); nothing about it is baked into the
+extension. Fixture pages: one whose `<head>` blocks 500 ms on a synchronous script, one whose DOMContentLoaded a
+400 ms deferred script holds back.
+
+| What | Measured |
+|---|---|
+| the relay's arrival | `readyState: "loading"`, `readyAt` 8–110 ms (page clock; machine load) |
+| the payload script, parser-blocked page | 8–118 ms, `readyState: "loading"`, `document.body === null`, `window.__pageScriptStarted === false` (i.e. BEFORE the page's own first inline script) |
+| the payload script, deferred-script page | 8 ms, before DOMContentLoaded at 429 ms |
+| the same document signalled twice | `injection.completed` once, `injection.skipped` for the later `onCommitted` |
+| a second, different payload | the registration's patterns follow ITS manifest (`*://127.0.0.1/*` → `*://localhost/*`), the page-world id follows its page id, and only its own host is injected |
+| `stop` / reset | no dynamic content script AND no user script remains |
+| the facade WITHOUT `injectImmediately` | 430.0 ms — i.e. Chrome deferred it until `interactive` (this is why the flag is now passed) |
+
+The last row of the lane: `injection.completed.details.early` names it —
+`{ "lane": "userScripts", "at": 17.5, "readyState": "loading" }` — and `window.__ifyEarly` in the page holds
+the same clock. That is document_start for the PAYLOAD, proven from inside the page rather than asserted.
+
 
 
 ## 4. Regressions (the rest of the repository)

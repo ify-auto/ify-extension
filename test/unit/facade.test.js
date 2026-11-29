@@ -278,8 +278,36 @@ check(seventh.posted[0].token === 'RUN-INTERNAL-2', 'and the new token is bound'
 seventh.deliver({ kind: 'answer', id: seventh.posted[0].id, result: { ok: true, data: null } });
 await rebound;
 
+section(9, 'a document_start call waits for the document identity instead of posting without one');
+const early = page();
+vm.runInContext(Facade.source({ ...config, token: null, bindTimeoutMs: 2000 }), early.sandbox);
+const waiting = early.window.IFY.variables.get('email');
+await new Promise((resolve) => setTimeout(resolve, 40));
+check(early.posted.length === 0, 'nothing was posted before the worker claimed the document');
+early.window.__ifyBind({
+  executionId: 'EXEC-AAAA-BBBB-CCCC',
+  runId: 'EXEC-AAAA-BBBB-CCCC',
+  token: 'RUN-EARLY-9',
+  sessionId: 'SESSION-1',
+  pageId: 'BLS-MAR',
+  bridge: true
+});
+await new Promise((resolve) => setTimeout(resolve, 10));
+check(early.posted.length === 1, 'and the queued call went out the moment it was bound');
+check(early.posted[0]?.token === 'RUN-EARLY-9', 'carrying the document’s token', String(early.posted[0]?.token ?? null));
+early.deliver({ kind: 'answer', id: early.posted[0].id, result: { ok: true, data: 'user@example.com' } });
+check((await waiting) === 'user@example.com', 'and it settles with the answer');
+
+section(9.5, 'a document no worker claims fails fast instead of hanging');
+const orphan = page();
+vm.runInContext(Facade.source({ ...config, token: null, bindTimeoutMs: 120 }), orphan.sandbox);
+const refused = await orphan.window.IFY.variables.get('email').catch((error) => error);
+check(refused?.code === 'request_timeout', 'the call is refused when the document is never claimed', refused?.code ?? String(refused));
+check(/claim this document/.test(String(refused?.message ?? '')), 'naming the reason', String(refused?.message ?? ''));
+check(orphan.posted.length === 0, 'and nothing was posted');
+
 // Every request this test left unanswered is settled here, so no timeout timer keeps the process alive.
-for (const pageRef of [second, third, fourth, seventh]) {
+for (const pageRef of [second, third, fourth, seventh, early, orphan]) {
   for (const message of pageRef.posted) {
     pageRef.deliver({ kind: 'answer', id: message.id, result: { ok: false, code: 'test_ended', message: 'the test ended' } });
   }

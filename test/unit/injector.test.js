@@ -40,7 +40,17 @@ const state = {
   /** Releases the slow script (set when it starts). */
   releaseSlow: null,
   /** Every message the worker posted back into the page. */
-  posted: []
+  posted: [],
+  /** The dynamic content scripts registered right now — the `document_start` lane. */
+  early: [],
+  earlyRegistered: 0,
+  earlyRemoved: 0,
+  /** The page-world user scripts registered right now — the lane that runs the PAYLOAD at document_start. */
+  world: [],
+  worldRegistered: 0,
+  worldRemoved: 0,
+  /** What the page reports when the worker asks whether the payload already ran there. */
+  earlyMarker: null
 };
 
 /** One fake relay Port, exactly the shape `chrome.runtime.Port` has for a content script. */
@@ -103,6 +113,11 @@ globalThis.chrome = {
     executeScript: async (injection) => {
       const tabId = injection.target.tabId;
       const frameId = Array.isArray(injection.target.frameIds) ? injection.target.frameIds[0] : 0;
+      // THE PAGE-WORLD PROBE: the worker asks the page whether the payload already ran there.
+      if (typeof injection.func === 'function' && String(injection.func).includes('__ifyEarly')) {
+        state.probes = (state.probes ?? 0) + 1;
+        return [{ result: state.earlyMarker ?? null }];
+      }
       if (Array.isArray(injection.files)) {
         state.relayInjections.push({ tabId, frameId, files: injection.files });
         // THE RELAY CONNECTED: the Port Chrome opens for an injected content script.
@@ -135,6 +150,52 @@ globalThis.chrome = {
         return [{ result: { ok: true, name: job.name, value: null } }];
       }
       return [{ result: null }];
+    },
+    /**
+     * THE `document_start` LANE — the real registration API, with Chrome's two rules kept: an id cannot be
+     * registered twice, and unregistering an id that is not registered rejects.
+     */
+    getRegisteredContentScripts: async ({ ids } = {}) =>
+      state.early.filter((entry) => !Array.isArray(ids) || ids.includes(entry.id)),
+    registerContentScripts: async (scripts) => {
+      for (const entry of scripts) {
+        if (state.early.some((existing) => existing.id === entry.id)) {
+          throw new Error(`duplicate content script id: ${entry.id}`);
+        }
+        state.early.push(JSON.parse(JSON.stringify(entry)));
+        state.earlyRegistered += 1;
+      }
+    },
+    unregisterContentScripts: async ({ ids } = {}) => {
+      for (const id of Array.isArray(ids) ? ids : state.early.map((entry) => entry.id)) {
+        const index = state.early.findIndex((entry) => entry.id === id);
+        if (index === -1) throw new Error(`no content script with id: ${id}`);
+        state.early.splice(index, 1);
+        state.earlyRemoved += 1;
+      }
+    }
+  },
+  /**
+   * THE PAGE-WORLD LANE — `chrome.userScripts`, with Chrome's rules kept: an id cannot be registered twice,
+   * and unregister takes a filter.
+   */
+  userScripts: {
+    getScripts: async () => state.world.map((entry) => JSON.parse(JSON.stringify(entry))),
+    register: async (scripts) => {
+      for (const entry of scripts) {
+        if (state.world.some((existing) => existing.id === entry.id)) {
+          throw new Error(`duplicate user script id: ${entry.id}`);
+        }
+        state.world.push(JSON.parse(JSON.stringify(entry)));
+        state.worldRegistered += 1;
+      }
+    },
+    unregister: async ({ ids } = {}) => {
+      const drop = Array.isArray(ids) ? ids : state.world.map((entry) => entry.id);
+      const keep = state.world.filter((entry) => !drop.includes(entry.id));
+      state.world.length = 0;
+      state.world.push(...keep);
+      state.worldRemoved += 1;
     }
   }
 };
@@ -442,6 +503,158 @@ check(
 );
 state.slowScript = null;
 await injector.forget(12);
+
+section(12, 'the document_start lane is registered for the payload’s origins, and only as an optimisation');
+const { matchPatterns, EARLY_ID } = await import('../../inject/Early.js');
+check(
+  matchPatterns(['blsinternational.com']).join(',') === '*://blsinternational.com/*,*://*.blsinternational.com/*',
+  'a bare host becomes a host pattern and its wildcard',
+  matchPatterns(['blsinternational.com']).join(',')
+);
+check(
+  matchPatterns(['morocco.blsinternational.com/visa'])[0] === '*://morocco.blsinternational.com/visa*',
+  'a host with a path keeps the path'
+);
+check(
+  matchPatterns(['https://example.com/app?x=1'])[0] === 'https://example.com/app*',
+  'a full url keeps its scheme and drops the query'
+);
+check(matchPatterns(['visa/apply']).length === 0, 'a bare path is left to the observer lane');
+check(matchPatterns(['not a host']).length === 0, 'and so is a match string that is not a host at all');
+
+const armed = await injector.arm();
+check(armed.ok === true, 'the lane was armed', JSON.stringify(armed).slice(0, 200));
+check(state.early.length === 1 && state.early[0].id === EARLY_ID, 'exactly one content script is registered');
+check(state.early[0]?.runAt === 'document_start', 'at document_start');
+check(state.early[0]?.world === 'ISOLATED', 'in the ISOLATED world (the relay, never the page world)');
+check(state.early[0]?.js?.[0] === 'bridge/Relay.js', 'the file is the relay');
+check(state.early[0]?.allFrames === true, 'in every frame');
+check(state.early[0]?.matches?.includes('*://blsinternational.com/*'), 'for the payload’s host');
+check(state.early[0]?.matches?.includes('*://*.blsinternational.com/*'), 'and its subdomains');
+check(state.debuggerCalls.length === 0, 'and no debugger call was made to register it');
+
+const rearmed = await injector.arm();
+check(rearmed.ok === true && rearmed.reused === true, 'arming again reuses the registration');
+check(state.earlyRegistered === 1, 'so Chrome was asked once, not twice');
+
+check(armed.world?.ok === true, 'the PAGE-WORLD lane was armed too', JSON.stringify(armed.world));
+check(state.world.length === 1, 'one user script per manifest page', JSON.stringify(state.world.map((entry) => entry.id)));
+const worldLane = state.world[0] ?? null;
+check(worldLane?.runAt === 'document_start', 'at document_start', String(worldLane?.runAt));
+check(worldLane?.world === 'MAIN', 'in the MAIN world — the payload’s own code, not a relay', String(worldLane?.world));
+check(worldLane?.allFrames === true, 'in every frame');
+check(
+  Array.isArray(worldLane?.matches) && worldLane.matches.join(',') === (state.early[0]?.matches ?? []).join(','),
+  'for the same origins as the relay',
+  JSON.stringify(worldLane?.matches)
+);
+check(
+  String(worldLane?.js?.[0]?.code ?? '').includes('BLS-MAR'),
+  'and its code names THIS manifest page',
+  String(worldLane?.js?.[0]?.code ?? '').slice(0, 120)
+);
+check(
+  String(worldLane?.js?.[0]?.code ?? '').includes('/*SCRIPT:diagnose*/'),
+  'carrying the DELIVERED script source',
+  String(worldLane?.js?.[0]?.code ?? '').slice(-160)
+);
+check(
+  String(worldLane?.js?.[0]?.code ?? '').includes('window.__ifyEarly'),
+  'and the marker the worker adopts the document from'
+);
+
+section(13, 'a relay that arrives at document_start injects the document without a second relay');
+state.document = { id: 'DOC-EARLY', url: 'https://morocco.blsinternational.com/visa/early' };
+state.urls[15] = state.document.url;
+registry.claim(15, 'SESSION-1');
+const earlyPort = fakePort({ tabId: 15, frameId: 0, documentId: state.document.id, url: state.document.url });
+const earlySession = bridge.bind(earlyPort);
+const relaysBefore = state.relayInjections.length;
+const scriptsBefore = state.scripts.length;
+statuses.length = 0;
+
+const arrival = await injector.arrived({
+  session: earlySession,
+  url: state.document.url,
+  readyState: 'loading'
+});
+check(arrival.ok === true, 'the arrival injected the document', JSON.stringify(arrival).slice(0, 200));
+check(arrival.documentId === 'DOC-EARLY', 'in the document the relay reported');
+check(arrival.readyState === 'loading', 'and reports that the document was still parsing');
+check(state.relayInjections.length === relaysBefore, 'NO second relay was injected: the Port was already there');
+check(state.scripts.length === scriptsBefore + 2, 'and both scripts ran');
+check(
+  state.facadeInjections.at(-1)?.config?.context?.documentId === 'DOC-EARLY',
+  'the facade was bound to that document'
+);
+const completed = statuses.find((entry) => entry.name === 'injection.completed');
+check(completed?.details?.transition === 'document_start', 'the status names the lane that triggered it');
+check(completed?.details?.readyState === 'loading', 'and carries the evidence it ran during parsing');
+check(state.debuggerCalls.length === 0, 'and still no debugger call');
+
+const reconnected = await injector.arrived({
+  session: earlySession,
+  url: state.document.url,
+  readyState: 'complete'
+});
+check(reconnected.ok === true && reconnected.duplicate === true, 'a RECONNECTED relay does not re-inject the document');
+check(state.scripts.length === scriptsBefore + 2, 'and nothing ran again');
+
+section(14, 'a document the page-world lane already ran is ADOPTED, never run twice');
+state.document = { id: 'DOC-WORLD', url: 'https://morocco.blsinternational.com/visa/world' };
+state.urls[16] = state.document.url;
+registry.claim(16, 'SESSION-1');
+const worldPort = fakePort({ tabId: 16, frameId: 0, documentId: state.document.id, url: state.document.url });
+const worldSession = bridge.bind(worldPort);
+state.earlyMarker = {
+  pageId: 'BLS-MAR',
+  at: 4.2,
+  readyState: 'loading',
+  done: true,
+  error: null,
+  scripts: [
+    { name: 'diagnose', ok: true, code: null, at: 5 },
+    { name: 'submit', ok: true, code: null, at: 6 }
+  ]
+};
+const scriptsBeforeWorld = state.scripts.length;
+const facadeBeforeWorld = state.facadeInjections.length;
+statuses.length = 0;
+
+const adopted = await injector.arrived({ session: worldSession, url: state.document.url, readyState: 'loading' });
+state.earlyMarker = null;
+
+check(adopted.ok === true, 'the document is reported as served', JSON.stringify(adopted).slice(0, 240));
+check(adopted.early?.lane === 'userScripts', 'and the lane that served it is named', JSON.stringify(adopted.early));
+check(state.scripts.length === scriptsBeforeWorld, 'NO script was run a second time');
+check(
+  state.facadeInjections.length === facadeBeforeWorld + 1,
+  'while the facade IS bound to this document (which releases the queued calls)'
+);
+check(
+  state.facadeInjections.at(-1)?.config?.token === adopted.executions?.[0],
+  'with the document’s first execution as its token',
+  JSON.stringify({ token: state.facadeInjections.at(-1)?.config?.token, executions: adopted.executions })
+);
+check(adopted.executions?.length === 2, 'one execution per declared script', JSON.stringify(adopted.executions));
+const completedWorld = statuses.find((entry) => entry.name === 'injection.completed');
+check(
+  completedWorld?.details?.early?.lane === 'userScripts',
+  'and the status names the lane, with the page’s own clock',
+  JSON.stringify(completedWorld?.details?.early ?? null)
+);
+check(state.debuggerCalls.length === 0, 'still without one debugger call');
+
+section(15, 'the lane goes away with the payload');
+await injector.forget(15);
+await injector.forget(16);
+const disarmed = await injector.disarm();
+check(disarmed.ok === true && disarmed.removed === true, 'the registrations were removed');
+check(state.early.length === 0, 'and no relay content script is left registered');
+check(state.world.length === 0, 'and no page-world user script either');
+check(injector.state().early.state === 'idle', 'the relay lane says it is idle');
+check(injector.state().early.world.state === 'idle', 'and so does the page-world lane');
+check(state.debuggerCalls.length === 0, 'with no debugger call in the whole suite');
 
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exitCode = fail === 0 ? 0 : 1;

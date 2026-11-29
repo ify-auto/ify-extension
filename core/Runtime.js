@@ -361,8 +361,25 @@ export class Runtime {
       this.frame.settle(message.id ?? null, message.result ?? null);
       return { ok: true };
     }
+    if (message.kind === KINDS.ready) {
+      /**
+       * THE `document_start` ARRIVAL — the earliest a document can be offered to the runtime.
+       *
+       * The relay reports itself the moment the content script runs, which is before the page's own
+       * scripts. It decides NOTHING: the session's claim, the manifest match and the document claim are all
+       * still made by the injector, and a relay that reconnects (a bfcache restore, a suspended worker) is
+       * refused as a duplicate of the document that is already running.
+       */
+      const arrival = this.injector.arrived({
+        session,
+        url: isText(message.url) ? message.url : null,
+        readyState: isText(message.readyState) ? message.readyState : null
+      });
+      Promise.resolve(arrival).catch((error) => this.log('arrival-failed', error?.message ?? String(error)));
+      return { ok: true };
+    }
     if (message.kind !== KINDS.request) {
-      // `ready` (and anything a later relay version adds) is information, not a request.
+      // Anything a later relay version adds is information, not a request.
       return { ok: true, ignored: true };
     }
     if (!isText(message.id) || !isText(message.use)) {
@@ -413,6 +430,13 @@ export class Runtime {
     }
 
     this.registry.observing = true;
+    /**
+     * THE `document_start` LANE IS ARMED BEFORE OBSERVATION STARTS, so the FIRST navigation of the session
+     * already finds a relay waiting in the document instead of reaching it after `onCommitted`. It is an
+     * optimisation: a browser without `chrome.scripting.registerContentScripts` reports the refusal and the
+     * observer lane carries on unchanged.
+     */
+    const early = await this.injector.arm();
     this.observer.start();
     this.state = 'observing';
 
@@ -441,7 +465,12 @@ export class Runtime {
       observing: true,
       tabs: tabs.filter(Boolean),
       opened,
-      injected
+      injected,
+      // WHAT THE `document_start` LANE COVERS, or why it is not there.
+      early:
+        early?.ok === true
+          ? { id: early.id ?? null, matches: early.matches ?? [], reused: early.reused === true }
+          : { error: early?.error ?? 'early_unavailable' }
     });
     return {
       ok: true,
@@ -451,7 +480,11 @@ export class Runtime {
         observing: true,
         tabs: tabs.filter(Boolean),
         opened,
-        injected
+        injected,
+        early:
+          early?.ok === true
+            ? { id: early.id ?? null, matches: early.matches ?? [], reused: early.reused === true }
+            : { error: early?.error ?? 'early_unavailable' }
       }
     };
   }
@@ -611,6 +644,11 @@ export class Runtime {
     }
 
     this.state = this.registry.started().length > 0 ? 'observing' : 'synchronized';
+    /**
+     * A NEW PACKAGE MAY NAME DIFFERENT ORIGINS, so a session that is already running re-registers the
+     * `document_start` lane from the manifest that just arrived.
+     */
+    if (this.registry.started().length > 0) await this.injector.arm();
     this.dispatcher.status('payload.synchronized', applied.data ?? {});
     return applied;
   }

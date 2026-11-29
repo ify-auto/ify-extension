@@ -33,6 +33,11 @@ It does not start a browser and it does nothing on its own — it needs the
 
    Then **Save and reconnect**.
 
+4. **Allow user scripts — once per Chrome profile.** `chrome://extensions` → the extension's **Details** →
+   switch on **Allow User Scripts**. This is what lets the extension run the payload's own code at
+   `document_start`, before any page script. Without it the payload still runs, a few milliseconds later (as
+   the page starts parsing), and **Options → State** shows `early.world.unavailable` for this lane.
+
 4. Start the local server. The extension connects to it; **State** shows the identity it was given
    (`EXT-…`) and the connection, and the local panel lists the instance on **Sessions → Extensions**.
 

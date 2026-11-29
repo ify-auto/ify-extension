@@ -393,7 +393,7 @@ a mailbox body or a credential.
 
 ```
 Injector (worker)                              page
-  ├─ chrome.scripting.executeScript( relay ) ──▶ ISOLATED world: bridge/Relay.js
+  ├─ (document_start lane) registerContentScripts → ISOLATED world: bridge/Relay.js, before any page script
   │                                              └─ chrome.runtime.connect → one Port per document
   ├─ chrome.scripting.executeScript( facade ) ─▶ MAIN world: window.IFY = Proxy{…}
   ├─ chrome.scripting.executeScript( script ) ─▶ MAIN world: a script awaiting IFY.…
@@ -401,6 +401,15 @@ Injector (worker)                              page
 
   NO chrome.debugger, NO Runtime.addBinding, NO Runtime.evaluate.
 ```
+
+* **The relay is already there at `document_start` when the payload's origins are known.** When a session
+  starts, the injector registers `bridge/Relay.js` as a dynamic content script
+  (`chrome.scripting.registerContentScripts`, `runAt: 'document_start'`, `allFrames: true`,
+  `world: 'ISOLATED'`) for the origins the accepted manifest's `pages[].match` strings name. Every document
+  on those origins therefore has a relay before its own `<head>` scripts run, and the worker injects the
+  facade and the scripts while the document is still parsing. The registration is removed on a stop, on a
+  revoke, and before a new package's origins replace it. If the API is unavailable (or a match string cannot
+  be expressed as a pattern), the observer lane below does the same job one signal later.
 
 * `window.IFY` is a **forwarding shell** installed by `chrome.scripting`. It holds no session, no variable, no
   mailbox and no debugger privilege — it can only post a message and settle one promise per request id.
@@ -749,6 +758,57 @@ new document and is matched again.
 > claimed and never reported — two observer signals for one document, no `injection.*` status. The evidence and
 > the proposed fix are in [`live-verification.md`](live-verification.md) §4. `IFY.browser.reload()` (CDP
 > `Page.reload`) produces the same navigation and is verified green.
+
+### When the document is reached — `document_start`
+
+Two signals announce a document, and both end in the SAME decision (the three gates above):
+
+| lane | what announces it | when |
+|---|---|---|
+| `document_start` | the registered relay connects its Port (`{ kind: 'ready', readyState, at }`) | before the page's own `<head>` scripts run |
+| observer | `webNavigation.onCommitted`, history/fragment route changes, a tab already open at `start` | after the navigation committed |
+
+The lane is registered from the ACCEPTED manifest when a session starts. Each `match` entry that is a host
+becomes a host pattern and its wildcard (`blsinternational.com` →
+`*://blsinternational.com/*`, `*://*.blsinternational.com/*`); an entry carrying a path keeps it
+(`…/visa*`); an entry that cannot be expressed as a pattern (a bare path, or a host carrying a port) is left
+to the observer. `runtime.started` (status and answer) says what the lane covers:
+
+```json
+{ "early": { "id": "ifyPageRelay", "matches": ["*://blsinternational.com/*", "*://*.blsinternational.com/*"], "reused": false } }
+```
+
+**How to verify it on a real page.** `injection.completed` carries the evidence:
+
+```json
+{ "state": "injection.completed",
+  "details": { "transition": "committed", "readyState": "loading", "readyAt": 16,
+               "early": { "lane": "userScripts", "at": 17.5, "readyState": "loading" },
+               "scripts": ["BLSIFY", "STEPS"] } }
+```
+
+`early` is present only when the payload's own `document_start` code ran this document, and `early.at` is that
+moment on the page's own clock. `readyAt` is the relay's arrival, kept on the bridge session. Nothing is
+guessed: a lane that did not run reports nothing.
+
+> **What `document_start` guarantees now.** MEASURED in Chrome 158 (`test/live/document-start.test.js`, 52
+> checks, with a payload the extension had never seen): the payload's code runs **before the page's own first
+> inline script** — the fixture's first script sets `window.__pageScriptStarted`, and the payload records that
+> it was still `false` — at 8–18 ms, with `document.body === null` and `readyState: "loading"`. The relay
+> arrives at the same moment and carries IFY; the worker's claim still decides whether requests are served.
+>
+> **What it needs.** The `userScripts` permission (declared in `manifest.json`) AND the operator's **Allow User
+> Scripts** switch: `chrome://extensions` → the extension's **Details** → *Allow User Scripts*. Chrome 138+
+> does not expose `chrome.userScripts` without it. Without the switch the extension reports
+> `early.world.unavailable` in `runtime.started` and the RELAY lane serves the payload a few milliseconds
+> later (measured 18–118 ms, still before `DOMContentLoaded`).
+>
+> **What it costs, stated.** A user-script registration is global to the profile, so while ONE session runs the
+> payload's code is present in every tab on those origins, guarded synchronously by the page's own `match`
+> strings. A tab no session owns never binds, so the payload's first `IFY` call there fails fast
+> (`request_timeout` after 5 s) — but that tab's script does run its non-IFY code. With more than one session
+> running the page-world lane is not armed at all (it carries exactly one session's identity) and the relay
+> lane serves them.
 
 ## 11. One complete example
 

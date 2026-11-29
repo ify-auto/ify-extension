@@ -32,6 +32,13 @@ function bootstrap(config) {
   const declaredEvents = Array.isArray(config.events) ? config.events : [];
   const declaredVariables = Array.isArray(config.variables) ? config.variables : [];
   const timeoutMs = Number.isFinite(config.timeoutMs) ? config.timeoutMs : 60000;
+  /**
+   * HOW LONG A `document_start` CALL MAY WAIT FOR THE WORKER TO CLAIM THE DOCUMENT.
+   *
+   * Shorter than a request timeout on purpose: a tab that no session owns never gets claimed, and a payload
+   * there must fail its first IFY call quickly instead of hanging for a minute.
+   */
+  const bindTimeoutMs = Number.isFinite(config.bindTimeoutMs) ? config.bindTimeoutMs : 5000;
 
   const state = {
     executionId: config.executionId,
@@ -40,8 +47,21 @@ function bootstrap(config) {
     sessionId: config.sessionId,
     pageId: config.pageId,
     bridge: config.bridge === true,
-    context: config.context && typeof config.context === 'object' ? config.context : {}
+    context: config.context && typeof config.context === 'object' ? config.context : {},
+    /**
+     * WHETHER THE WORKER HAS CLAIMED THIS DOCUMENT.
+     *
+     * A `document_start` script runs BEFORE the relay connects, so at that moment the worker does not know
+     * this document or its execution token. `call()` therefore waits (bounded) for the binding instead of
+     * sending an unidentified request. In the ordinary lane `__ifyBind` runs before the script's first line,
+     * so nothing waits.
+     */
+    bound: config.token ? true : false
   };
+  let releaseBound = null;
+  const bound = new Promise(function (resolve) {
+    releaseBound = resolve;
+  });
 
   if (window[INSTALLED] === true && window[KEY]) {
     // A second execution in the same document re-binds the facade; the worker still validates the context.
@@ -93,6 +113,31 @@ function bootstrap(config) {
       );
     }
     const wait = Number.isFinite(limit) ? limit : timeoutMs;
+    /**
+     * A `document_start` CALL WAITS FOR THIS DOCUMENT'S IDENTITY.
+     *
+     * The script started before the worker had seen the relay, so the request must not be posted with no
+     * execution token: it waits (bounded by the same limit) until `__ifyBind` names the execution. Everything
+     * else — the correlation id, the timer, the answer — is unchanged.
+     */
+    if (state.bound !== true) {
+      return new Promise(function (resolve, reject) {
+        const timer = setTimeout(function () {
+          reject(
+            failure('request_timeout', 'the IFY runtime did not claim this document within ' + bindTimeoutMs + ' ms')
+          );
+        }, bindTimeoutMs);
+        bound.then(function () {
+          clearTimeout(timer);
+          resolve(send(use, payload, wait));
+        });
+      });
+    }
+    return send(use, payload, wait);
+  }
+
+  /** The request itself, once this document has an identity. */
+  function send(use, payload, wait) {
     counter += 1;
     const id = 'REQ-' + Date.now().toString(36).toUpperCase() + '-' + segment() + counter.toString(36).toUpperCase();
     return new Promise(function (resolve, reject) {
@@ -159,6 +204,12 @@ function bootstrap(config) {
     state.pageId = next.pageId;
     if (next.context && typeof next.context === 'object') state.context = next.context;
     if (next.bridge === true) state.bridge = true;
+    // THE DOCUMENT NOW HAS AN IDENTITY: a call that was waiting for one may go out.
+    state.bound = true;
+    if (releaseBound) {
+      releaseBound();
+      releaseBound = null;
+    }
     return true;
   };
 
@@ -676,6 +727,9 @@ function bootstrap(config) {
  * This is the function `chrome.scripting.executeScript` is asked to call, and Chrome AWAITS the promise it
  * returns (measured), so the verdict the Injector reads is the script's real outcome. A script that throws is
  * reported as a verdict, not as a silent `null`.
+ *
+ * `bind: false` runs a script WITHOUT re-binding the facade. That is the `document_start` lane: the script
+ * starts before the worker knows the document, so the binding arrives from the worker afterwards.
  */
 async function run(input) {
   const job = input && typeof input === 'object' ? input : {};
@@ -689,7 +743,7 @@ async function run(input) {
         message: 'the IFY runtime is not installed in this document'
       };
     }
-    if (job.state && typeof window.__ifyBind === 'function') window.__ifyBind(job.state);
+    if (job.bind !== false && job.state && typeof window.__ifyBind === 'function') window.__ifyBind(job.state);
     window.__ifyScript = typeof job.name === 'string' ? job.name : null;
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     // eslint-disable-next-line no-new-func

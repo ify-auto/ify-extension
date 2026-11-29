@@ -152,6 +152,9 @@ export class Bridge {
       origin: isText(sender.origin) ? sender.origin : null,
       port,
       connectedAt: Date.now(),
+      /** What the relay reported about the document when it arrived (`document_start` evidence). */
+      readyState: null,
+      readyAt: null,
       seq: this.seq
     };
     this.sessions.set(key, session);
@@ -166,6 +169,15 @@ export class Bridge {
     const port = session.port;
     port.onMessage?.addListener((message) => {
       if (!message || typeof message !== 'object') return;
+      /**
+       * THE RELAY'S ARRIVAL REPORT IS KEPT ON THE SESSION. `readyState: 'loading'` plus a small `at` (the
+       * page's own clock) is the evidence that this document was reached at `document_start`; it is what a
+       * status snapshot and a live test read instead of trusting a claim.
+       */
+      if (message.kind === KINDS.ready) {
+        session.readyState = isText(message.readyState) ? message.readyState : null;
+        session.readyAt = Number.isFinite(message.at) ? message.at : null;
+      }
       try {
         this.handlers.onMessage(session, message);
       } catch (error) {
@@ -206,6 +218,19 @@ export class Bridge {
       if (best === null || session.seq > best.seq) best = session;
     }
     return best;
+  }
+
+  /**
+   * THE RELAY BOUND TO EXACTLY THIS DOCUMENT, or null.
+   *
+   * A `document_start` relay connects before the worker has been told anything about the document, so the
+   * injector looks it up by the identity Chrome reported on the Port. This is a STRICT lookup: unlike
+   * `session()`, it never falls back to another document of the same frame — the whole point is to prove
+   * that THIS document is already listening.
+   */
+  exact({ tabId, frameId = 0, documentId = null } = {}) {
+    if (!isText(documentId)) return null;
+    return this.sessions.get(keyOf({ tabId, frameId, documentId })) ?? null;
   }
 
   /** Every session of one tab (a tab closed, or the runtime stopped). */
@@ -346,7 +371,10 @@ export class Bridge {
         frameId: session.frameId,
         documentId: session.documentId,
         url: session.url,
-        connectedAt: session.connectedAt
+        connectedAt: session.connectedAt,
+        // WHEN THE RELAY ARRIVED, as the page itself measured it (null until its `ready` report).
+        readyState: session.readyState ?? null,
+        readyAt: session.readyAt ?? null
       })),
       waiting: this.waiters.size
     };
